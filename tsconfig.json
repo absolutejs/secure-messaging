@@ -3,11 +3,7 @@
     "declaration": true,
     "esModuleInterop": true,
     "forceConsistentCasingInFileNames": true,
-    "lib": [
-      "DOM",
-      "DOM.Iterable",
-      "ESNext"
-    ],
+    "lib": ["DOM", "DOM.Iterable", "ESNext"],
     "module": "ESNext",
     "moduleResolution": "bundler",
     "noUncheckedIndexedAccess": true,
@@ -17,13 +13,6 @@
     "target": "ES2022",
     "verbatimModuleSyntax": true
   },
-  "exclude": [
-    "dist",
-    "node_modules"
-  ],
-  "include": [
-    "src/**/*",
-    "tests/**/*",
-    "changelog/**/*"
-  ]
+  "exclude": ["dist", "node_modules"],
+  "include": ["src/**/*", "tests/**/*", "changelog/**/*"]
 }
