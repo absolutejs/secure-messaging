@@ -5,6 +5,16 @@
 		{
 			"changes": [
 				{
+					"kind": "fixed",
+					"summary": "Health watching no longer breaks frozen dependencies: a store passed through Object.freeze threw a TypeError on its first method call once wrapped, because a proxy must return a frozen object's methods unchanged. The watcher now stands on an object that inherits from the dependency"
+				}
+			],
+			"date": "2026-12-21",
+			"version": "0.7.1"
+		},
+		{
+			"changes": [
+				{
 					"detail": "`@absolutejs/secure-messaging/health` exports `createSecureMessagingHealthChecks` for `@absolutejs/health`. A failed send was caught and left in the outbox, and a message that can't be accepted stops every receive, with nothing reporting either. `messaging_delivery` shows the delivery service failing, `messaging_inbox` receives that keep failing (two receives at once, the app's mistake, don't count), `messaging_store` the store failing with missing tables at once, `messaging_directory` the KeyPackage directory failing, and, given the store, `messaging_outbox` warns when messages have waited over 15 min. The client records everything itself. Messages name calls and outcome kinds only, never a conversation, device, identity or message. `@absolutejs/health` is an optional peer.",
 					"kind": "added",
 					"summary": "Health checks for delivery, the inbox, the store, the KeyPackage directory and the outbox",
