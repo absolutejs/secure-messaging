@@ -143,6 +143,31 @@ the store's atomic commit contract.
 
 See [SECURITY.md](./SECURITY.md) before production use.
 
+## Health checks
+
+`@absolutejs/secure-messaging/health` gives `@absolutejs/health` described checks, all for the team.
+
+```ts
+import { createHealthChecker } from "@absolutejs/health";
+import { createSecureMessagingHealthChecks } from "@absolutejs/secure-messaging/health";
+
+const checker = createHealthChecker({
+  checks: createSecureMessagingHealthChecks({ store }),
+});
+```
+
+Nothing to wire: `createSecureMessagingClient` records each call to the delivery service, the store and the KeyPackage directory, and each receive. A failed send is caught and waits in the outbox, and a message that can't be accepted stops every receive until it is dealt with; both show here instead of going unnoticed. Messages name calls and outcome kinds only, never a conversation, device, identity, message id or message.
+
+| Check                 | Fails or warns when                                                                                                                                             |
+| --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `messaging_delivery`  | The delivery service fails. 3 in a row, or half of 5 or more, fails; refused credentials fail at once.                                                          |
+| `messaging_inbox`     | Receiving keeps failing, such as one tampered, replayed or unauthorized message holding up every receive. Two receives at once (the app's mistake) don't count. |
+| `messaging_store`     | The store fails. Missing tables fail at once.                                                                                                                   |
+| `messaging_directory` | The KeyPackage directory fails, so nobody can be invited or recovered.                                                                                          |
+| `messaging_outbox`    | With a `store`: messages have waited in the outbox for over `outboxStaleAfterMs` (15 min). It warns.                                                            |
+
+Options: `windowMs` (15 min), `failAfter` (3), `graceMs` (2 min), `store`, `outboxStaleAfterMs`, `exclude`, `describe` and `group`. `@absolutejs/health` is an optional peer.
+
 ## License
 
 Apache-2.0

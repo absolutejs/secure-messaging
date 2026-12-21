@@ -10,21 +10,30 @@
         "typebox": "^1.4.8",
       },
       "devDependencies": {
-        "@absolutejs/changelog": "^0.9.1",
+        "@absolutejs/changelog": "^0.10.6",
         "@absolutejs/e2ee-mls": "0.5.0",
+        "@absolutejs/health": "0.7.0",
         "@absolutejs/secure-transfer": "0.3.2",
         "@types/bun": "^1.3.14",
         "prettier": "^3.9.0",
         "typescript": "^5.9.0",
       },
+      "peerDependencies": {
+        "@absolutejs/health": ">=0.6.0 <0.8.0",
+      },
+      "optionalPeers": [
+        "@absolutejs/health",
+      ],
     },
   },
   "packages": {
-    "@absolutejs/changelog": ["@absolutejs/changelog@0.9.1", "", { "dependencies": { "typescript": "^5.8.3" }, "bin": { "absolute-changelog": "dist/cli.js" } }, "sha512-IwTgqv/kf8jIdOQnQJaBvdo0a+fBy8jxdKf5dVXwXcEKxtIO7DH5Nssg1hR0alOBksw4vxn8WlLTa4qpvg7UaA=="],
+    "@absolutejs/changelog": ["@absolutejs/changelog@0.10.6", "", { "dependencies": { "typescript": "^5.8.3" }, "bin": { "absolute-changelog": "dist/cli.js" } }, "sha512-KJtg671t0smBpLoKRgxlgD7j9mzBdev3jKu7NFCV5GrNrHidKVzfMHauK/SFMJh0dtDNJ1KZMWNRKhZ9P2o++w=="],
 
     "@absolutejs/e2ee": ["@absolutejs/e2ee@0.8.1", "", { "dependencies": { "@absolutejs/manifest": "^0.10.0", "typebox": "^1.4.8" } }, "sha512-ihZTuhps57sjvKgjYZ/40uK5fgNTbo8QdMRLmKJVcadM2/9URpVMLA/rms7OH3osIBsjshNAf/fLI0cEOjOvGw=="],
 
     "@absolutejs/e2ee-mls": ["@absolutejs/e2ee-mls@0.5.0", "", { "dependencies": { "@absolutejs/manifest": "^0.9.0", "@noble/ciphers": "2.2.0", "@noble/hashes": "2.0.1", "@sinclair/typebox": "^0.34.0", "ts-mls": "2.0.0-rc.16" }, "peerDependencies": { "@absolutejs/e2ee": ">=0.8.0 <0.9" } }, "sha512-sajkWuSIzsc6A1H/XG3d6SHkQMRfDRJ9YsDRaQTVyY3H2ihRTrs5TQufeBDvy6R1cR+SsXS+dT/YHMweJAbtcg=="],
+
+    "@absolutejs/health": ["@absolutejs/health@0.7.0", "", { "dependencies": { "@absolutejs/manifest": "^0.10.0", "typebox": "^1.4.8" }, "peerDependencies": { "elysia": "^2.0.0-rc.0" }, "optionalPeers": ["elysia"] }, "sha512-YwVdvUzld3Yy/pSi0T82/iroqI4n+JIQMqy6LqGJSSyoXIvpJYO0WFZ+MJtJLRzfpLXwDmwi3Bcoh5gQLk7YnQ=="],
 
     "@absolutejs/manifest": ["@absolutejs/manifest@0.10.0", "", { "peerDependencies": { "typebox": ">=1.3.0 <2" }, "bin": { "absolute-manifest": "dist/cli.js" } }, "sha512-aBzi7PPFfEl51DdJfB2XXT5KHBiLlB0KeNHsU68XnfeqZmjOtFdxlcxYjbGep94sDTCgAbapNLCT+D4azDL5Eg=="],
 
