@@ -34,6 +34,11 @@ import {
   type SecureMessagingRemoveInput,
   type SecureMessagingSendInput,
 } from "./types";
+import {
+  recordMessagingFailure,
+  recordMessagingSuccess,
+  watchMessagingCalls,
+} from "./healthLog";
 
 const MAXIMUM_HANDLER_REPLIES = 16;
 
@@ -122,6 +127,14 @@ export const createSecureMessagingClient = (
     throw new SecureMessagingConfigurationError(
       "Managed recovery requires one explicit recovery verifier, and strict E2EE forbids one.",
     );
+  // The delivery service, the store and the KeyPackage directory are
+  // recorded for `@absolutejs/secure-messaging/health`.
+  const delivery = watchMessagingCalls("delivery", options.delivery);
+  const store = watchMessagingCalls("store", options.store);
+  const keyPackageDirectory = watchMessagingCalls(
+    "directory",
+    options.keyPackageDirectory,
+  );
   const sessions = new Map<string, SessionEntry>();
   const withConversationLock = createConversationLock();
   const now = options.now ?? Date.now;
@@ -183,7 +196,7 @@ export const createSecureMessagingClient = (
       const sealedState = await options.provider.sealConversationState(
         entry.session,
       );
-      const committed = await options.store.commit({
+      const committed = await store.commit({
         conversation: {
           conversationId,
           revision,
@@ -291,7 +304,7 @@ export const createSecureMessagingClient = (
         throw new SecureMessagingConfigurationError(
           `Conversation ${conversationId} is already registered.`,
         );
-      const stored = await options.store.loadConversation(conversationId);
+      const stored = await store.loadConversation(conversationId);
       if (stored === undefined)
         throw new SecureMessagingProtocolError(
           `Conversation ${conversationId} has no durable state.`,
@@ -321,14 +334,14 @@ export const createSecureMessagingClient = (
       throw new SecureMessagingConfigurationError(
         "Outbox flush limit must be between 1 and 1000.",
       );
-    const entries = await options.store.listOutbox(limit);
+    const entries = await store.listOutbox(limit);
     if (entries.length > 0) {
-      await options.delivery.send(entries.map(({ message }) => message));
-      await options.store.removeOutbox(entries.map(({ queueId }) => queueId));
+      await delivery.send(entries.map(({ message }) => message));
+      await store.removeOutbox(entries.map(({ queueId }) => queueId));
     }
     return Object.freeze({
       delivered: Object.freeze(entries.map(({ queueId }) => queueId)),
-      hasMore: (await options.store.listOutbox(1)).length > 0,
+      hasMore: (await store.listOutbox(1)).length > 0,
     });
   };
 
@@ -336,8 +349,8 @@ export const createSecureMessagingClient = (
     entries: readonly SecureMessagingOutboxEntry[],
   ): Promise<"delivered" | "queued"> => {
     try {
-      await options.delivery.send(entries.map(({ message }) => message));
-      await options.store.removeOutbox(entries.map(({ queueId }) => queueId));
+      await delivery.send(entries.map(({ message }) => message));
+      await store.removeOutbox(entries.map(({ queueId }) => queueId));
       return "delivered";
     } catch {
       return "queued";
@@ -459,7 +472,7 @@ export const createSecureMessagingClient = (
       credential: options.deviceCredential,
       expiresAt,
     });
-    await options.keyPackageDirectory.publish(keyPackage);
+    await keyPackageDirectory.publish(keyPackage);
     return keyPackage.id;
   };
 
@@ -477,9 +490,7 @@ export const createSecureMessagingClient = (
           "Invitation",
         );
         const entry = requireActiveEntry(input.conversationId);
-        const keyPackage = await options.keyPackageDirectory.claim(
-          input.identityId,
-        );
+        const keyPackage = await keyPackageDirectory.claim(input.identityId);
         if (keyPackage === undefined)
           throw new SecureMessagingProtocolError(
             `No KeyPackage is available for identity ${input.identityId}.`,
@@ -800,12 +811,7 @@ export const createSecureMessagingClient = (
         throw new SecureMessagingProtocolError(
           `Conversation ${conversationId} does not have a pending invitation.`,
         );
-      if (
-        !(await options.store.removeConversation(
-          conversationId,
-          entry.revision,
-        ))
-      ) {
+      if (!(await store.removeConversation(conversationId, entry.revision))) {
         await discardEntry(conversationId, entry);
         throw new SecureMessagingProtocolError(
           "Pending invitation changed concurrently; reload is required.",
@@ -874,7 +880,7 @@ export const createSecureMessagingClient = (
           throw new SecureMessagingProtocolError(
             "Membership policy rejected the recovery grant.",
           );
-        const keyPackage = await options.keyPackageDirectory.claim(
+        const keyPackage = await keyPackageDirectory.claim(
           request.subjectIdentityId,
         );
         if (
@@ -977,7 +983,7 @@ export const createSecureMessagingClient = (
       );
     receiving = true;
     try {
-      const batch = await options.delivery.receive({
+      const batch = await delivery.receive({
         deviceId: options.deviceCredential.deviceId,
         ...(cursor === undefined ? {} : { value: cursor }),
       });
@@ -1033,7 +1039,7 @@ export const createSecureMessagingClient = (
               expiresAt: frame.expiresAt,
               messageId: frame.id,
             };
-            const replay = await options.store.inspectInbound(inbound);
+            const replay = await store.inspectInbound(inbound);
             if (replay === "duplicate") {
               duplicates.push(frame.id);
               return;
@@ -1086,7 +1092,7 @@ export const createSecureMessagingClient = (
             }
             if (disposition === "reject") {
               await session.close();
-              const recorded = await options.store.recordInbound(inbound);
+              const recorded = await store.recordInbound(inbound);
               if (recorded === "conflict")
                 throw new SecureMessagingProtocolError(
                   `Message identifier ${frame.id} was reused with different bytes.`,
@@ -1146,7 +1152,7 @@ export const createSecureMessagingClient = (
             expiresAt: frame.expiresAt,
             messageId: frame.id,
           };
-          const replay = await options.store.inspectInbound(inbound);
+          const replay = await store.inspectInbound(inbound);
           if (replay === "duplicate") {
             duplicates.push(frame.id);
             return;
@@ -1240,7 +1246,7 @@ export const createSecureMessagingClient = (
       }
       if (replies.length > 0) await deliverEntries(replies);
       if (batch.cursor !== undefined)
-        await options.delivery.acknowledge({
+        await delivery.acknowledge({
           cursor: batch.cursor,
           deviceId: options.deviceCredential.deviceId,
         });
@@ -1260,17 +1266,39 @@ export const createSecureMessagingClient = (
     }
   };
 
+  // Each receive is recorded for `@absolutejs/secure-messaging/health`: one
+  // frame that can't be accepted fails every receive until it is dealt with.
+  // Calling receive twice at once is the app's mistake, not the inbox's.
+  const recordedReceive = async <Result>(
+    run: () => Promise<Result>,
+  ): Promise<Result> => {
+    try {
+      const result = await run();
+      recordMessagingSuccess("receive", "receive");
+      return result;
+    } catch (error) {
+      if (!(error instanceof SecureMessagingConfigurationError))
+        recordMessagingFailure("receive", "receive", error);
+      throw error;
+    }
+  };
+
   const receive = (cursor?: string): Promise<SecureMessagingReceiveResult> =>
-    receiveInternal(cursor) as Promise<SecureMessagingReceiveResult>;
+    recordedReceive(
+      () => receiveInternal(cursor) as Promise<SecureMessagingReceiveResult>,
+    );
 
   const receiveAndHandle = (
     handler: SecureMessagingApplicationHandler,
     cursor?: string,
   ): Promise<SecureMessagingHandledReceiveResult> =>
-    receiveInternal(
-      cursor,
-      handler,
-    ) as Promise<SecureMessagingHandledReceiveResult>;
+    recordedReceive(
+      () =>
+        receiveInternal(
+          cursor,
+          handler,
+        ) as Promise<SecureMessagingHandledReceiveResult>,
+    );
 
   return Object.freeze({
     acceptInvitation,
