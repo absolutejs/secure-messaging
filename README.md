@@ -168,6 +168,16 @@ Nothing to wire: `createSecureMessagingClient` records each call to the delivery
 
 Options: `windowMs` (15 min), `failAfter` (3), `graceMs` (2 min), `store`, `outboxStaleAfterMs`, `exclude`, `describe` and `group`. `@absolutejs/health` is an optional peer.
 
+A failure is reported by the most specific reason in its cause chain. When a
+store adapter wraps a refused password or an unreachable host as "durability
+uncertain", the check says the password is refused, or that the host can't be
+reached. A rejected message stays a rejected message. Postgres SQLSTATEs
+(including 28P01 and 28000) and Redis error words (`NOAUTH`, `WRONGPASS`,
+`READONLY`, `OOM`, `LOADING`, `BUSY`) are read. Adapters can say a kind
+themselves with `messagingFailure(kind, message, { cause })`. That, along with
+`watchMessagingCalls` and the `recordMessaging*` recorders, is exported from
+`@absolutejs/secure-messaging/health`.
+
 ## License
 
 Apache-2.0

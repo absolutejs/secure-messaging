@@ -31,7 +31,16 @@ import {
 
 export {
   clearMessagingHealthLog,
+  MESSAGING_FAILURE,
+  messagingFailure,
+  messagingFailureKind,
+  recordMessagingFailure,
+  recordMessagingProblem,
+  recordMessagingSuccess,
+  watchMessagingCalls,
+  type MessagingFailureKind,
   type MessagingHealthEvent,
+  type MessagingHealthSeries,
 } from "./healthLog";
 
 export type SecureMessagingHealthCheckName =
