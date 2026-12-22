@@ -6,6 +6,28 @@
 			"changes": [
 				{
 					"kind": "fixed",
+					"summary": "A failure is reported by the most specific reason in its cause chain: a store adapter's 'durability uncertain' wrapper no longer hides a refused password or an unreachable host beneath it (a rejected message stays protocol). Refused Postgres credentials (28P01, 28000) and Redis error words (NOAUTH, WRONGPASS, NOPERM, READONLY, OOM, LOADING, BUSY) are classified",
+					"symbols": [
+						"messagingFailureKind"
+					]
+				},
+				{
+					"kind": "added",
+					"summary": "messagingFailure(kind) hints, read first through causes, and watchMessagingCalls, recordMessagingSuccess/Problem/Failure and messagingFailureKind exported from @absolutejs/secure-messaging/health",
+					"symbols": [
+						"messagingFailure",
+						"watchMessagingCalls",
+						"MessagingFailureKind"
+					]
+				}
+			],
+			"date": "2026-12-22",
+			"version": "0.7.2"
+		},
+		{
+			"changes": [
+				{
+					"kind": "fixed",
 					"summary": "Health watching no longer breaks frozen dependencies: a store passed through Object.freeze threw a TypeError on its first method call once wrapped, because a proxy must return a frozen object's methods unchanged. The watcher now stands on an object that inherits from the dependency"
 				}
 			],
