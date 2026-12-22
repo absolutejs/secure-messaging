@@ -19,6 +19,8 @@ const conversation = (
 const store = (
   stored: SecureMessagingStoredConversation | undefined,
 ): SecureMessagingStore => ({
+  getDispatch: async () => null,
+  changeDispatch: async () => true,
   commit: async () => "committed",
   inspectInbound: async () => "new",
   listOutbox: async () => [],

@@ -61,7 +61,8 @@ export type SecureMessagingHealthOptions = {
    *  `observed.wouldBe`). Default 2 min. */
   graceMs?: number;
   /** The store, read for `messaging_outbox`. */
-  store?: Pick<SecureMessagingStore, "listOutbox">;
+  store?: Pick<SecureMessagingStore, "listOutbox"> &
+    Partial<Pick<SecureMessagingStore, "getDispatch">>;
   /** How long messages may wait in the outbox. Default 15 min. */
   outboxStaleAfterMs?: number;
   /** Leave out checks for parts the app doesn't use. */
@@ -248,13 +249,33 @@ export const createSecureMessagingHealthChecks = (
    * something: messages that keep waiting mean nothing is flushing it. */
   let waitingSince: number | null = null;
   const outbox = async (
-    store: Pick<SecureMessagingStore, "listOutbox">,
+    store: Pick<SecureMessagingStore, "listOutbox"> &
+      Partial<Pick<SecureMessagingStore, "getDispatch">>,
   ): Promise<CheckResult> => {
     const staleMs = options.outboxStaleAfterMs ?? DEFAULT_OUTBOX_STALE_MS;
     const at = now();
     let queued: number;
     try {
-      queued = (await store.listOutbox(OUTBOX_SAMPLE + 1)).length;
+      const sample = await store.listOutbox(OUTBOX_SAMPLE + 1);
+      queued = sample.length;
+      if (store.getDispatch) {
+        const states = await Promise.all(
+          sample.slice(0, 16).map((e) => store.getDispatch!(e.queueId)),
+        );
+        const blocked = states.filter((value) => {
+          if (value === null) return false;
+          const state = JSON.parse(value);
+          return (
+            ["expired", "denied", "invalid"].includes(state.phase) ||
+            (state.phase === "checking" && at - state.at >= 60000)
+          );
+        }).length;
+        if (blocked)
+          return verdict("fail", "Queued delivery requires operator review", {
+            blocked,
+            queued,
+          });
+      }
     } catch {
       return verdict("warn", "The outbox couldn't be read", {
         readable: false,

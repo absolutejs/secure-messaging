@@ -5,6 +5,28 @@
 		{
 			"changes": [
 				{
+					"kind": "breaking",
+					"summary": "Fence application writes and require ordered, reviewable encrypted delivery.",
+					"migration": {
+						"instruction": "Replace receive with classified receiveAndHandle calls. Configure protected write grants, durable transport deduplication, deliveryGuard and an ordered dispatch journal. Reconcile historical queues offline.",
+						"manual": true
+					},
+					"symbols": [
+						"SecureMessagingStore",
+						"SecureMessagingClientBaseOptions",
+						"SecureMessagingHandledReceiveResult",
+						"SecureMessagingFlushResult",
+						"SecureMessagingClient",
+						"SecureMessagingHealthOptions"
+					]
+				}
+			],
+			"date": "2026-12-22",
+			"version": "0.8.0"
+		},
+		{
+			"changes": [
+				{
 					"kind": "fixed",
 					"summary": "A failure is reported by the most specific reason in its cause chain: a store adapter's 'durability uncertain' wrapper no longer hides a refused password or an unreachable host beneath it (a rejected message stays protocol). Refused Postgres credentials (28P01, 28000) and Redis error words (NOAUTH, WRONGPASS, NOPERM, READONLY, OOM, LOADING, BUSY) are classified",
 					"symbols": [

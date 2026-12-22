@@ -1,3 +1,4 @@
+import { capture } from "./capture";
 import type {
   AuthenticationService,
   DeliveryMessage,
@@ -94,7 +95,14 @@ const createStore = () => {
   const conversations = new Map<string, SecureMessagingStoredConversation>();
   const receipts = new Map<string, string>();
   const outbox = new Map<string, SecureMessagingOutboxEntry>();
+  const journal = new Map<string, string>();
   const store: SecureMessagingStore = {
+    getDispatch: async (key) => journal.get(key) ?? null,
+    changeDispatch: async (key, expected, value) => {
+      if ((journal.get(key) ?? null) !== expected) return false;
+      journal.set(key, value);
+      return true;
+    },
     commit: async ({
       conversation,
       expectedRevision,
@@ -211,7 +219,12 @@ test("orchestrates a durable MLS invitation and bidirectional messaging", async 
   const bobStore = createStore();
   let id = 0;
   const common = {
-    delivery,
+    delivery: { ...delivery, durableDeduplication: true as const },
+    deliveryGuard: {
+      tenantId: "test",
+      authorize: async () => true,
+      review: async () => ({ actorId: "tester", allowed: true as const }),
+    },
     idFactory: () => `membership-${id++}`,
     keyPackageDirectory,
     membershipPolicy: {
@@ -262,7 +275,7 @@ test("orchestrates a durable MLS invitation and bidirectional messaging", async 
   });
   expect(invitation.delivery).toBe("delivered");
   expect(invitation.epoch).toBe(1);
-  const pending = await bob.receive();
+  const pending = await capture(bob);
   expect(pending.joined).toEqual([]);
   expect(pending.pendingInvitations).toEqual(["conversation-1"]);
   expect(bobStore.conversations.get("conversation-1")?.status).toBe(
@@ -283,7 +296,7 @@ test("orchestrates a durable MLS invitation and bidirectional messaging", async 
   const update = await alice.selfUpdate("conversation-1", 30_000);
   expect(update.delivery).toBe("delivered");
   expect(update.epoch).toBe(2);
-  expect((await bob.receive()).messages[0]?.kind).toBe("membership-change");
+  expect((await capture(bob)).messages[0]?.kind).toBe("membership-change");
 
   await alice.send({
     conversationId: "conversation-1",
@@ -293,7 +306,7 @@ test("orchestrates a durable MLS invitation and bidirectional messaging", async 
     recipientDeviceId: "bob-laptop",
     ttlMs: 30_000,
   });
-  const receivedByBob = await bob.receive();
+  const receivedByBob = await capture(bob);
   expect(receivedByBob.messages[0]?.kind).toBe("application");
   if (receivedByBob.messages[0]?.kind === "application")
     expect(
@@ -316,7 +329,7 @@ test("orchestrates a durable MLS invitation and bidirectional messaging", async 
     recipientDeviceId: "alice-phone",
     ttlMs: 30_000,
   });
-  const receivedByAlice = await alice.receive();
+  const receivedByAlice = await capture(alice);
   expect(receivedByAlice.messages[0]?.kind).toBe("application");
   expect(aliceStore.conversations.get("conversation-1")?.revision).toBe(5);
   expect(bobStore.conversations.get("conversation-1")?.revision).toBe(5);
@@ -358,7 +371,7 @@ test("orchestrates a durable MLS invitation and bidirectional messaging", async 
   });
   expect(recovery.delivery).toBe("delivered");
   expect(recovery.epoch).toBe(3);
-  expect((await replacement.receive()).joined).toEqual(["conversation-1"]);
+  expect((await capture(replacement)).joined).toEqual(["conversation-1"]);
   const oldDescriptor: SecureTransferDescriptor = {
     attachmentId: "attachment-1",
     capability: {
@@ -408,7 +421,7 @@ test("orchestrates a durable MLS invitation and bidirectional messaging", async 
     ttlMs: 30_000,
   });
   expect(removedDelivery.securityEpoch).toBe(recovery.epoch);
-  await expect(restoredBob.receive()).rejects.toThrow();
+  await expect(capture(restoredBob)).rejects.toThrow();
 
   await alice.send({
     conversationId: "conversation-1",
@@ -419,7 +432,7 @@ test("orchestrates a durable MLS invitation and bidirectional messaging", async 
     recipientDeviceId: "bob-replacement",
     ttlMs: 30_000,
   });
-  const recoveredMessage = await replacement.receive();
+  const recoveredMessage = await capture(replacement);
   expect(recoveredMessage.messages[0]?.kind).toBe("application");
   if (recoveredMessage.messages[0]?.kind === "application") {
     expect(

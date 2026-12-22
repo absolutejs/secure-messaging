@@ -1,3 +1,4 @@
+import { capture } from "./capture";
 import { beforeEach, describe, expect, test } from "bun:test";
 import {
   clearMessagingHealthLog,
@@ -56,7 +57,7 @@ describe("secure messaging health", () => {
     const surface = createSurface();
     await surface.client.createConversation("conversation-1");
     await send(surface, "message-1");
-    await surface.client.receive();
+    await capture(surface.client);
     for (const name of [
       "messaging_delivery",
       "messaging_inbox",
@@ -103,6 +104,7 @@ describe("secure messaging health", () => {
     surface.setDeliveryFailure(false);
     await surface.client.flushOutbox();
     expect((await outbox()).status).toBe("pass");
+    await send(surface, "message-4");
     expect((await run("messaging_delivery")).status).not.toBe("fail");
   });
 
@@ -118,7 +120,7 @@ describe("secure messaging health", () => {
       },
     ]);
     for (let attempt = 0; attempt < 3; attempt += 1)
-      await expect(surface.client.receive()).rejects.toThrow("invalid");
+      await expect(capture(surface.client)).rejects.toThrow("invalid");
     const inbox = await run("messaging_inbox");
     expect(inbox.status).toBe("fail");
     expect(inbox.message).toContain("stops every receive");
@@ -129,8 +131,8 @@ describe("secure messaging health", () => {
   test("calling receive twice at once is the app's mistake, not the inbox's", async () => {
     const surface = createSurface();
     await surface.client.createConversation("conversation-1");
-    const first = surface.client.receive();
-    await expect(surface.client.receive()).rejects.toThrow("Concurrent");
+    const first = capture(surface.client);
+    await expect(capture(surface.client)).rejects.toThrow("Concurrent");
     await first;
     expect((await run("messaging_inbox")).observed?.failures).toBe(0);
   });

@@ -1,4 +1,11 @@
 import type {
+  MessagingDispatchState,
+  MessagingDeliveryGuard,
+  MessagingReview,
+  MessagingBlock,
+  MessagingHandler,
+} from "./dispatch";
+import type {
   AuthenticatedContext,
   DeliveryService,
   DecryptedMessage,
@@ -63,7 +70,7 @@ export type SecureMessagingInboundStatus = "conflict" | "duplicate" | "new";
 export type SecureMessagingStoreCommitResult =
   "committed" | "replay-conflict" | "state-conflict";
 
-export type SecureMessagingStore = {
+export type SecureMessagingStore = MessagingDispatchState & {
   /** Atomically commits state, a replay receipt, and queued delivery entries. */
   readonly commit: (input: {
     readonly conversation: SecureMessagingStoredConversation;
@@ -139,7 +146,8 @@ export type SecureMessagingInvitationDisposition =
   "accept" | "pending" | "reject";
 
 export type SecureMessagingClientBaseOptions = {
-  readonly delivery: DeliveryService;
+  readonly delivery: DeliveryService & { readonly durableDeduplication: true };
+  readonly deliveryGuard: MessagingDeliveryGuard;
   readonly deviceCredential: LocalDeviceCredential;
   readonly idFactory?: () => string;
   readonly keyPackageDirectory: KeyPackageDirectory;
@@ -230,6 +238,10 @@ export type SecureMessagingHandledReceiveResult = Omit<
   "messages"
 > & {
   readonly handled: readonly string[];
+  readonly events: readonly Exclude<
+    MessagingProcessResult,
+    { kind: "application" }
+  >[];
 };
 
 export type SecureMessagingRemoveInput = {
@@ -252,6 +264,7 @@ export type SecureMessagingDeliveryResult = {
 
 export type SecureMessagingFlushResult = {
   readonly delivered: readonly string[];
+  readonly blocked: readonly MessagingBlock[];
   readonly hasMore: boolean;
 };
 
@@ -264,7 +277,7 @@ export type SecureMessagingClient = {
     input: SecureMessagingInviteInput,
   ) => Promise<SecureMessagingMembershipDeliveryResult>;
   readonly loadConversation: (conversationId: string) => Promise<void>;
-  readonly receive: (cursor?: string) => Promise<SecureMessagingReceiveResult>;
+  readonly reviewOutbox: (input: MessagingReview) => Promise<void>;
   /**
    * Runs application handling before the inbound receipt is committed and
    * atomically queues returned replies with the advanced conversation state.
@@ -272,7 +285,7 @@ export type SecureMessagingClient = {
    * buffers are wiped before it returns.
    */
   readonly receiveAndHandle: (
-    handler: SecureMessagingApplicationHandler,
+    handler: MessagingHandler,
     cursor?: string,
   ) => Promise<SecureMessagingHandledReceiveResult>;
   readonly recoverMember: (

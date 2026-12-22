@@ -14,7 +14,8 @@ the surrounding application. This package never silently changes modes.
 import { createSecureMessagingClient } from "@absolutejs/secure-messaging";
 
 const messaging = createSecureMessagingClient({
-  delivery,
+  delivery: durableTransport,
+  deliveryGuard: { tenantId, authorize: canSend, review: verifyOperator },
   deviceCredential,
   keyPackageDirectory,
   membershipPolicy: {
@@ -77,15 +78,7 @@ authenticated purpose and security epoch; for application messages,
 mutated in-memory session and requires a durable reload, so an unauthenticated
 envelope cannot trigger authorization side effects.
 
-Version `0.5.1` adds `receiveAndHandle()` for request/receipt protocols. Its
-handler runs after MLS authentication and application policy, but before the
-inbound replay receipt or transport cursor is committed. Replies returned by the
-handler are protected at the same MLS epoch and placed in the durable outbox in
-the same store commit as the inbound receipt and advanced provider state. The
-method wipes inbound and reply plaintext and returns message IDs rather than
-plaintext. Use the authenticated request ID as the downstream idempotency key:
-an application side effect can be retried if the process exits before the atomic
-commit.
+The application handler runs after authentication and policy checks. The client atomically commits replies, inbound receipts and the new provider state. Write handlers use a separate protected execution ledger to recover a completed result if that commit fails.
 
 Version `0.6.0` exports `SecureMessagingDurabilityUncertainError` for the
 storage boundary where a mutation may have applied but its durability
@@ -109,8 +102,7 @@ the store's atomic commit contract.
   called only after cryptographic authentication. Treat delivery metadata and
   pre-decryption frame fields as untrusted everywhere else.
 - `receiveAndHandle()` transfers ownership of its handler's reply buffers to the
-  client and wipes them. Handler side effects must be idempotent because a crash
-  after the effect but before the store commit causes safe redelivery.
+  client and wipes them. Write handlers require durable grants. Review uncertain effects before allowing any replacement authorization.
 - Exact duplicates and already-expired frames can be acknowledged without being
   processed.
 - The store must atomically commit sealed provider state, its compare-and-set
@@ -181,3 +173,29 @@ themselves with `messagingFailure(kind, message, { cause })`. That, along with
 ## License
 
 Apache-2.0
+
+## Migration to 0.8
+
+Stop old writers. Inventory pending frames before upgrading. The old stores cannot establish ordering for equal timestamps. Reconcile those entries offline and quarantine leftovers. Keep original conversation states and replay receipts. Never reconstruct a new send from an uncertain frame. Use separate durable store and ledger scopes per tenant and device. Run the PostgreSQL dispatch migration or upgrade Redis ACLs and verify durable persistence before reopening. In-memory test doubles cannot provide these guarantees.
+
+Use receiveAndHandle for every receive. The callback owns plaintext only while running. Plain receive was removed. Use a read-only handler only for repeatable work without external effects. A write requires a protected ledger and an independently verified, expiring authorization. Bind it to the tenant, receiving device, authenticated sender, conversation, message ID, purpose, epoch and digest. Recheck current permission at dispatch. Never derive authority from a sender-supplied field alone.
+
+```ts
+const client = createSecureMessagingClient({
+  ...options,
+  delivery: durableTransport,
+  deliveryGuard: { tenantId, authorize: canSend, review: verifyOperator },
+});
+await client.receiveAndHandle({
+  kind: "write",
+  authorize: grantForAuthenticatedMessage,
+  ledger: protectedReplyLedger,
+  handle: submitAndReturnReplies,
+});
+```
+
+Use createPostgresMessagingLedger from @absolutejs/secure-messaging-postgres/ledger or an equivalent durable implementation. A completed redelivery loads the original protected replies with their original deadlines. Keep callbacks and results private. After a crash, stop active workers and use the ledger's pending and resolve APIs with verified evidence. Confirm the exact MessagingReplyRecord or record verified no effect before granting fresh authority. Never automatically repeat the handler. Keep the application confirmation separate from the delivery cursor. Non-application results are returned as events.
+
+Set durableDeduplication to true only when the transport durably binds a message ID within its authenticated tenant, sending device and conversation to exact recipient, kind and bytes. Identical submissions must be safe across process restarts. Reject conflicting content. Delivery guards must check current permission for every attempt, including retries. The transport must honor expiry at acceptance. A queued status requires a supervised flushOutbox loop.
+
+Review flushOutbox().blocked. An expired, invalid or denied head stops its conversation. A checking attempt interrupted for at least 60 seconds needs review. An interrupted send may retry the identical frame after 60 seconds. Supply the exact queueId, reviewId, decision, reason and evidence to reviewOutbox. The host must verify the operator and return an allowed actor ID. Release requires fresh permission on the next send and cannot restore expired frames. Discard only after checking destination state. Discarded membership messages can require a fresh join. Keep dispatch tombstones and audit records through the replay horizon. Each scan inspects at most 1,000 entries, so resolve blocked heads promptly.

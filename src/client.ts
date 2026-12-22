@@ -1,4 +1,11 @@
 import {
+  createDispatch,
+  queuedId,
+  handleApplication,
+  requireHandler,
+  type MessagingHandler,
+} from "./dispatch";
+import {
   requireMessagingSessionMode,
   validateRecoveryGrant,
   validateRecoveryRequest,
@@ -20,16 +27,13 @@ import {
   SECURE_MESSAGING_FRAME_CONTRACT,
   type SecureMessagingClient,
   type SecureMessagingClientOptions,
-  type SecureMessagingApplicationHandler,
   type SecureMessagingApplicationReply,
-  type SecureMessagingFlushResult,
   type SecureMessagingHandledReceiveResult,
   type SecureMessagingInboundReceipt,
   type SecureMessagingInviteInput,
   type SecureMessagingMembershipDeliveryResult,
   type SecureMessagingOutboxEntry,
   type SecureMessagingPolicyInput,
-  type SecureMessagingReceiveResult,
   type SecureMessagingRecoverInput,
   type SecureMessagingRemoveInput,
   type SecureMessagingSendInput,
@@ -71,7 +75,7 @@ const authorize = async (
   options: SecureMessagingClientOptions,
   input: SecureMessagingPolicyInput,
 ): Promise<void> => {
-  if (!(await options.policy.authorize(input)))
+  if ((await options.policy.authorize(input)) !== true)
     throw new SecureMessagingProtocolError(
       `Secure messaging policy rejected ${input.direction} message ${input.messageId}.`,
     );
@@ -327,36 +331,12 @@ export const createSecureMessagingClient = (
       });
     });
 
-  const flushOutbox = async (
-    limit = 100,
-  ): Promise<SecureMessagingFlushResult> => {
-    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1_000)
-      throw new SecureMessagingConfigurationError(
-        "Outbox flush limit must be between 1 and 1000.",
-      );
-    const entries = await store.listOutbox(limit);
-    if (entries.length > 0) {
-      await delivery.send(entries.map(({ message }) => message));
-      await store.removeOutbox(entries.map(({ queueId }) => queueId));
-    }
-    return Object.freeze({
-      delivered: Object.freeze(entries.map(({ queueId }) => queueId)),
-      hasMore: (await store.listOutbox(1)).length > 0,
-    });
-  };
-
-  const deliverEntries = async (
-    entries: readonly SecureMessagingOutboxEntry[],
-  ): Promise<"delivered" | "queued"> => {
-    try {
-      await delivery.send(entries.map(({ message }) => message));
-      await store.removeOutbox(entries.map(({ queueId }) => queueId));
-      return "delivered";
-    } catch {
-      return "queued";
-    }
-  };
-
+  const {
+    flush: drain,
+    deliver: deliverEntries,
+    reviewOutbox,
+  } = createDispatch(options, store, delivery, now);
+  const flushOutbox = (limit?: number) => drain(limit);
   const send = async (input: SecureMessagingSendInput) => {
     const outbox = await withConversationLock(
       input.conversationId,
@@ -452,7 +432,7 @@ export const createSecureMessagingClient = (
       };
       const queued = Object.freeze({
         message,
-        queueId: `${input.conversationId}:${input.id}`,
+        queueId: await queuedId(message),
       });
       return queued;
     });
@@ -538,7 +518,7 @@ export const createSecureMessagingClient = (
             };
             entries.push({
               message,
-              queueId: `${input.conversationId}:${id}`,
+              queueId: await queuedId(message),
             });
           }
           for (const handshake of membership.handshake) {
@@ -566,7 +546,7 @@ export const createSecureMessagingClient = (
               };
               entries.push({
                 message,
-                queueId: `${input.conversationId}:${id}`,
+                queueId: await queuedId(message),
               });
             }
           }
@@ -602,13 +582,13 @@ export const createSecureMessagingClient = (
     });
   };
 
-  const buildHandshakeEntries = (input: {
+  const buildHandshakeEntries = async (input: {
     readonly conversationId: string;
     readonly createdAt: number;
     readonly expiresAt: number;
     readonly membership: MembershipChange;
     readonly recipientDeviceIds: readonly string[];
-  }): readonly SecureMessagingOutboxEntry[] => {
+  }): Promise<readonly SecureMessagingOutboxEntry[]> => {
     if (input.membership.welcomes.length !== 0)
       throw new SecureMessagingProtocolError(
         "Provider unexpectedly produced Welcome messages for this membership change.",
@@ -635,7 +615,7 @@ export const createSecureMessagingClient = (
         };
         entries.push({
           message,
-          queueId: `${input.conversationId}:${id}`,
+          queueId: await queuedId(message),
         });
       }
     }
@@ -662,7 +642,7 @@ export const createSecureMessagingClient = (
     readonly entries: readonly SecureMessagingOutboxEntry[];
     readonly epoch: number;
   }> => {
-    const entries = buildHandshakeEntries(input);
+    const entries = await buildHandshakeEntries(input);
     await commitEntry({
       entry: input.entry,
       expectedRevision: input.entry.revision,
@@ -926,10 +906,10 @@ export const createSecureMessagingClient = (
           };
           entries.push({
             message: welcomeMessage,
-            queueId: `${request.conversationId}:${welcomeId}`,
+            queueId: await queuedId(welcomeMessage),
           });
           entries.push(
-            ...buildHandshakeEntries({
+            ...(await buildHandshakeEntries({
               conversationId: request.conversationId,
               createdAt: currentTime,
               expiresAt,
@@ -941,7 +921,7 @@ export const createSecureMessagingClient = (
                     deviceId !== options.deviceCredential.deviceId &&
                     !lost.has(deviceId),
                 ),
-            }),
+            })),
           );
           if (
             entries.some(
@@ -972,11 +952,10 @@ export const createSecureMessagingClient = (
   };
 
   const receiveInternal = async (
-    cursor?: string,
-    handler?: SecureMessagingApplicationHandler,
-  ): Promise<
-    SecureMessagingReceiveResult | SecureMessagingHandledReceiveResult
-  > => {
+    cursor: string | undefined,
+    handler: MessagingHandler,
+  ): Promise<SecureMessagingHandledReceiveResult> => {
+    requireHandler(handler);
     if (receiving)
       throw new SecureMessagingConfigurationError(
         "Concurrent receive calls are not supported.",
@@ -992,7 +971,9 @@ export const createSecureMessagingClient = (
       const joined: string[] = [];
       const pendingInvitations: string[] = [];
       const rejected: string[] = [];
-      const messages: SecureMessagingReceiveResult["messages"][number][] = [];
+      const events: Array<
+        SecureMessagingHandledReceiveResult["events"][number]
+      > = [];
       const handled: string[] = [];
       const replies: SecureMessagingOutboxEntry[] = [];
       for (const deliveryMessage of batch.messages) {
@@ -1171,35 +1152,54 @@ export const createSecureMessagingClient = (
             // Inbound authorization deliberately runs only after the MLS
             // provider has authenticated the frame and its additional data.
             // A rejected policy decision discards the mutated session below.
-            await authorize(options, {
-              conversationId: deliveryMessage.conversationId,
-              direction: "inbound",
-              expiresAt: frame.expiresAt,
-              messageBytes:
-                result?.kind === "application"
-                  ? result.message.plaintext.length
-                  : frame.protectedBytes.length,
-              messageId: frame.id,
-              purpose: frame.authenticatedContext.purpose,
-              securityEpoch: frame.authenticatedContext.securityEpoch,
-              senderDeviceId: frame.authenticatedContext.senderId,
-            });
-            if (
-              result?.kind === "application" &&
-              result.message.plaintext.length >
-                options.policy.maximumMessageBytes
-            )
-              throw new SecureMessagingProtocolError(
-                `Decrypted message ${frame.id} exceeds the plaintext limit.`,
-              );
+            try {
+              await authorize(options, {
+                conversationId: deliveryMessage.conversationId,
+                direction: "inbound",
+                expiresAt: frame.expiresAt,
+                messageBytes:
+                  result?.kind === "application"
+                    ? result.message.plaintext.length
+                    : frame.protectedBytes.length,
+                messageId: frame.id,
+                purpose: frame.authenticatedContext.purpose,
+                securityEpoch: frame.authenticatedContext.securityEpoch,
+                senderDeviceId: frame.authenticatedContext.senderId,
+              });
+              if (
+                result?.kind === "application" &&
+                result.message.plaintext.length >
+                  options.policy.maximumMessageBytes
+              )
+                throw new SecureMessagingProtocolError(
+                  `Decrypted message ${frame.id} exceeds the plaintext limit.`,
+                );
+            } catch (error) {
+              if (result?.kind === "application")
+                result.message.plaintext.fill(0);
+              throw error;
+            }
             let responseEntries: readonly SecureMessagingOutboxEntry[] = [];
-            if (result?.kind === "application" && handler !== undefined) {
+            if (result?.kind === "application") {
               let response: readonly SecureMessagingApplicationReply[] = [];
               try {
-                response = await handler({
-                  id: frame.id,
-                  message: result.message,
-                });
+                response = await handleApplication(
+                  handler,
+                  { id: frame.id, message: result.message },
+                  {
+                    tenantId: options.deliveryGuard.tenantId,
+                    deviceId: options.deviceCredential.deviceId,
+                    conversationId: deliveryMessage.conversationId,
+                    messageId: frame.id,
+                    senderId: frame.authenticatedContext.senderId,
+                    securityEpoch: frame.authenticatedContext.securityEpoch,
+                    purpose: frame.authenticatedContext.purpose,
+                    digest: frameDigest,
+                    expiresAt: frame.expiresAt,
+                  },
+                  now,
+                  options.policy.maximumMessageBytes,
+                );
                 if (
                   response.length > MAXIMUM_HANDLER_REPLIES ||
                   response.some(({ id }) => id === frame.id) ||
@@ -1232,10 +1232,10 @@ export const createSecureMessagingClient = (
                 : { outbox: responseEntries }),
             });
             if (result !== undefined) {
-              if (result.kind === "application" && handler !== undefined) {
+              if (result.kind === "application") {
                 handled.push(frame.id);
                 replies.push(...responseEntries);
-              } else messages.push(result);
+              } else events.push(result);
             }
           } catch (error) {
             if (sessions.get(deliveryMessage.conversationId) === entry)
@@ -1258,9 +1258,11 @@ export const createSecureMessagingClient = (
         pendingInvitations: Object.freeze(pendingInvitations),
         rejected: Object.freeze(rejected),
       };
-      return handler === undefined
-        ? Object.freeze({ ...common, messages: Object.freeze(messages) })
-        : Object.freeze({ ...common, handled: Object.freeze(handled) });
+      return Object.freeze({
+        ...common,
+        handled: Object.freeze(handled),
+        events: Object.freeze(events),
+      });
     } finally {
       receiving = false;
     }
@@ -1283,13 +1285,8 @@ export const createSecureMessagingClient = (
     }
   };
 
-  const receive = (cursor?: string): Promise<SecureMessagingReceiveResult> =>
-    recordedReceive(
-      () => receiveInternal(cursor) as Promise<SecureMessagingReceiveResult>,
-    );
-
   const receiveAndHandle = (
-    handler: SecureMessagingApplicationHandler,
+    handler: MessagingHandler,
     cursor?: string,
   ): Promise<SecureMessagingHandledReceiveResult> =>
     recordedReceive(
@@ -1313,7 +1310,7 @@ export const createSecureMessagingClient = (
     invite,
     loadConversation,
     publishKeyPackage,
-    receive,
+    reviewOutbox,
     receiveAndHandle,
     recoverMember,
     rejectInvitation,

@@ -21,6 +21,7 @@ export const manifest = defineManifest<{
       "bind a sensitive application message to an expected MLS epoch",
       "detect replayed secure messages",
       "retry delivery without losing advanced group state",
+      "review blocked frames and recover protected handler replies",
       "use an untrusted delivery service safely",
     ],
     keywords: [

@@ -30,6 +30,8 @@ export const credential: LocalDeviceCredential = {
 export const createSurface = (
   invitationDisposition: SecureMessagingInvitationDisposition = "accept",
 ) => {
+  let permission = true;
+  let failAck = false;
   let currentTime = 1_000;
   let commitFailure = false;
   let queue: DeliveryMessage[] = [];
@@ -47,14 +49,27 @@ export const createSurface = (
   const pending = new Map<string, SecureMessagingOutboxEntry>();
   const sessions = new Map<string, MessagingSession>();
   const keyPackages = new Map<string, E2EEKeyPackage>();
+  let lost = false;
+  const seen = new Map<string, string>();
   const delivery: DeliveryService = {
     acknowledge: async ({ cursor }) => {
+      if (failAck) throw Error("ack");
       acknowledgements.push(cursor);
     },
     receive: async () => ({ cursor: "cursor-1", messages: queue }),
     send: async (messages) => {
       if (deliveryFailure) throw new Error("delivery unavailable");
-      queue = [...queue, ...messages];
+      for (const m of messages) {
+        const k = JSON.stringify([m.conversationId, m.id]),
+          data = JSON.stringify(m);
+        if (seen.has(k)) {
+          if (seen.get(k) !== data) throw Error("conflict");
+          continue;
+        }
+        seen.set(k, data);
+        queue = [...queue, m];
+      }
+      if (lost) throw Error("lost");
     },
   };
   const keyPackageDirectory: KeyPackageDirectory = {
@@ -69,7 +84,14 @@ export const createSurface = (
     },
     remove: async () => undefined,
   };
+  const journal = new Map<string, string>();
   const store: SecureMessagingStore = {
+    getDispatch: async (key) => journal.get(key) ?? null,
+    changeDispatch: async (key, expected, value) => {
+      if ((journal.get(key) ?? null) !== expected) return false;
+      journal.set(key, value);
+      return true;
+    },
     commit: async ({
       conversation,
       expectedRevision,
@@ -201,32 +223,42 @@ export const createSurface = (
     sealConversationState: async (session) =>
       new TextEncoder().encode(session.conversationId),
   };
-  const client = createSecureMessagingClient({
-    delivery,
-    deviceCredential: credential,
-    keyPackageDirectory,
-    membershipPolicy: {
-      authorize: () => true,
-      reviewInvitation: () => invitationDisposition,
-    },
-    now: () => currentTime,
-    policy: {
-      authorize: (input) => {
-        policyAuthorizations.push({ input, processedMessages });
-        return true;
+  const restart = () =>
+    createSecureMessagingClient({
+      delivery: { ...delivery, durableDeduplication: true as const },
+      deliveryGuard: {
+        tenantId: "test",
+        authorize: async () => permission,
+        review: async () => ({ actorId: "tester", allowed: true as const }),
       },
-      maximumFrameBytes: 4_096,
-      maximumFutureSkewMs: 100,
-      maximumMessageBytes: 256,
-      maximumTtlMs: 1_000,
-      securityMode: "strict-e2ee",
-    },
-    provider,
-    store,
-  });
+      deviceCredential: credential,
+      keyPackageDirectory,
+      membershipPolicy: {
+        authorize: () => true,
+        reviewInvitation: () => invitationDisposition,
+      },
+      now: () => currentTime,
+      policy: {
+        authorize: (input) => {
+          policyAuthorizations.push({ input, processedMessages });
+          return true;
+        },
+        maximumFrameBytes: 4_096,
+        maximumFutureSkewMs: 100,
+        maximumMessageBytes: 256,
+        maximumTtlMs: 1_000,
+        securityMode: "strict-e2ee",
+      },
+      provider,
+      store,
+    });
   return {
+    setPermission: (allowed: boolean) => (permission = allowed),
+    setAckFailure: (fail: boolean) => (failAck = fail),
     acknowledgements,
-    client,
+    client: restart(),
+    restart,
+    loseSendAck: (v: boolean) => (lost = v),
     getQueue: () => queue,
     pending,
     policyAuthorizations,

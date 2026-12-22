@@ -1,3 +1,4 @@
+import { capture } from "./capture";
 import { describe, expect, test } from "bun:test";
 import {
   SECURE_MESSAGING_FRAME_CONTRACT,
@@ -19,13 +20,13 @@ describe("secure messaging client", () => {
     });
     expect(sent.securityEpoch).toBe(0);
 
-    const first = await surface.client.receive();
+    const first = await capture(surface.client);
     expect(first.messages[0]?.kind).toBe("application");
     if (first.messages[0]?.kind === "application")
       expect(
         new TextDecoder().decode(first.messages[0].message.plaintext),
       ).toBe("hello");
-    const second = await surface.client.receive(first.cursor);
+    const second = await capture(surface.client, first.cursor);
     expect(second.duplicates).toEqual(["message-1"]);
     expect(surface.acknowledgements).toEqual(["cursor-1", "cursor-1"]);
     expect(surface.policyAuthorizations).toEqual([
@@ -61,17 +62,20 @@ describe("secure messaging client", () => {
     });
     let inbound: Uint8Array | undefined;
     const reply = new TextEncoder().encode("receipt");
-    const handled = await surface.client.receiveAndHandle(({ message }) => {
-      inbound = message.plaintext;
-      expect(new TextDecoder().decode(message.plaintext)).toBe("request");
-      return [
-        {
-          id: "receipt-1",
-          plaintext: reply,
-          purpose: "agent-exchange.receipt",
-          ttlMs: 500,
-        },
-      ];
+    const handled = await surface.client.receiveAndHandle({
+      kind: "read-only",
+      handle: ({ message }) => {
+        inbound = message.plaintext;
+        expect(new TextDecoder().decode(message.plaintext)).toBe("request");
+        return [
+          {
+            id: "receipt-1",
+            plaintext: reply,
+            purpose: "agent-exchange.receipt",
+            ttlMs: 500,
+          },
+        ];
+      },
     });
 
     expect(handled.handled).toEqual(["request-1"]);
@@ -80,7 +84,7 @@ describe("secure messaging client", () => {
     expect(reply).toEqual(new Uint8Array(7));
     expect(surface.acknowledgements).toEqual(["cursor-1"]);
 
-    const response = await surface.client.receive();
+    const response = await capture(surface.client);
     expect(response.duplicates).toContain("request-1");
     const application = response.messages.find(
       (message) => message.kind === "application",
@@ -104,15 +108,18 @@ describe("secure messaging client", () => {
     });
 
     await expect(
-      surface.client.receiveAndHandle(() => {
-        throw new Error("destination unavailable");
+      surface.client.receiveAndHandle({
+        kind: "read-only",
+        handle: () => {
+          throw new Error("destination unavailable");
+        },
       }),
-    ).rejects.toThrow("destination unavailable");
+    ).rejects.toThrow("Application handling failed");
     expect(surface.acknowledgements).toEqual([]);
 
     await surface.client.loadConversation("conversation-1");
     await expect(
-      surface.client.receiveAndHandle(() => []),
+      surface.client.receiveAndHandle({ kind: "read-only", handle: () => [] }),
     ).resolves.toMatchObject({ handled: ["request-1"] });
     expect(surface.acknowledgements).toEqual(["cursor-1"]);
   });
@@ -145,7 +152,7 @@ describe("secure messaging client", () => {
       ttlMs: 10,
     });
     surface.setNow(1_011);
-    expect((await surface.client.receive()).expired).toEqual(["expiring"]);
+    expect((await capture(surface.client)).expired).toEqual(["expiring"]);
 
     surface.setQueue([]);
     surface.setNow(1_100);
@@ -156,7 +163,7 @@ describe("secure messaging client", () => {
       purpose: "chat.message",
       ttlMs: 10,
     });
-    await surface.client.receive();
+    await capture(surface.client);
     surface.setQueue([]);
     await surface.client.send({
       conversationId: "conversation-1",
@@ -165,7 +172,9 @@ describe("secure messaging client", () => {
       purpose: "chat.message",
       ttlMs: 10,
     });
-    await expect(surface.client.receive()).rejects.toThrow("reused");
+    expect(surface.getQueue()).toHaveLength(0);
+    surface.setQueue([...surface.pending.values()].map((e) => e.message));
+    await expect(capture(surface.client)).rejects.toThrow("reused");
   });
 
   test("rejects restored state for another conversation", async () => {
@@ -190,7 +199,7 @@ describe("secure messaging client", () => {
     });
     surface.setNow(899);
 
-    await expect(surface.client.receive()).rejects.toThrow("future");
+    await expect(capture(surface.client)).rejects.toThrow("future");
     expect(surface.acknowledgements).toEqual([]);
   });
 
@@ -215,7 +224,8 @@ describe("secure messaging client", () => {
 
     surface.setDeliveryFailure(false);
     expect(await surface.client.flushOutbox()).toEqual({
-      delivered: ["conversation-1:queued-message"],
+      delivered: [expect.stringMatching(/^v2[.]/)],
+      blocked: [],
       hasMore: false,
     });
     expect(surface.pending.size).toBe(0);
@@ -269,8 +279,8 @@ describe("secure messaging client", () => {
       },
     ]);
 
-    expect((await surface.client.receive()).rejected).toEqual(["welcome-1"]);
-    expect((await surface.client.receive()).duplicates).toEqual(["welcome-1"]);
+    expect((await capture(surface.client)).rejected).toEqual(["welcome-1"]);
+    expect((await capture(surface.client)).duplicates).toEqual(["welcome-1"]);
     await expect(
       surface.client.send({
         conversationId: "unsolicited",
@@ -305,7 +315,7 @@ describe("secure messaging client", () => {
       },
     ]);
 
-    expect((await surface.client.receive()).pendingInvitations).toEqual([
+    expect((await capture(surface.client)).pendingInvitations).toEqual([
       "pending-conversation",
     ]);
     await expect(
