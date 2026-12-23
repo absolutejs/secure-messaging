@@ -232,3 +232,7 @@ Revoke the exact enrollment before recovery. To reuse a device ID, require new v
 ## Secure Transfer 0.4
 
 Use a shared transactional attachment ledger with live enrollment and conversation authorization. Keep the object and receipt namespace isolated per tenant. Restart unfinished 0.3 uploads under new IDs. Preserve protected completed receipts until expiry. Authenticate the current sender and epoch before activation. Only an authorized worker should run pending object cleanup.
+
+## Secure Transfer 0.5
+
+Finish the offline capacity review and reserve space for both generations before preparing an attachment replacement. Verify the membership epoch before delivery. Reconcile the active revision after an interruption. Only the transfer ledger can confirm cleanup and return capacity.

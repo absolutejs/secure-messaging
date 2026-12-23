@@ -6,6 +6,16 @@
 			"changes": [
 				{
 					"kind": "added",
+					"summary": "Verify authenticated replacement delivery against Secure Transfer 0.5."
+				}
+			],
+			"date": "2026-12-22",
+			"version": "0.10.2"
+		},
+		{
+			"changes": [
+				{
+					"kind": "added",
 					"summary": "Verify post-recovery replacement delivery with the Secure Transfer 0.4 wire format."
 				}
 			],
