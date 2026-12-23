@@ -1,6 +1,7 @@
+import { createLifecycle } from "./lifecycle";
 import {
   createDispatch,
-  queuedId,
+  queuedId as makeId,
   handleApplication,
   requireHandler,
   type MessagingHandler,
@@ -47,6 +48,7 @@ import {
 const MAXIMUM_HANDLER_REPLIES = 16;
 
 type SessionEntry = {
+  generation: string;
   revision: number;
   readonly session: MessagingSession;
   status: "active" | "pending-invitation";
@@ -140,7 +142,7 @@ export const createSecureMessagingClient = (
     options.keyPackageDirectory,
   );
   const sessions = new Map<string, SessionEntry>();
-  const withConversationLock = createConversationLock();
+  const serialize = createConversationLock();
   const now = options.now ?? Date.now;
   const idFactory = options.idFactory ?? crypto.randomUUID;
   let receiving = false;
@@ -187,6 +189,39 @@ export const createSecureMessagingClient = (
     await entry.session.close().catch(() => undefined);
   };
 
+  const lifecycle = createLifecycle(options, store, async (c) => {
+    const e = sessions.get(c);
+    if (e) await discardEntry(c, e);
+  });
+  const withConversationLock = <T>(
+    c: string,
+    fn: () => Promise<T>,
+    mode: "normal" | "join" = "normal",
+  ) =>
+    serialize(c, () =>
+      lifecycle.run(
+        c,
+        async () => {
+          const e = sessions.get(c),
+            state = lifecycle.current(c).state;
+          if (
+            e &&
+            (e.revision !== state.revision ||
+              e.generation !== state.generation ||
+              e.session.epoch !== state.epoch)
+          ) {
+            await discardEntry(c, e);
+            throw new SecureMessagingProtocolError(
+              "Stale conversation; reload is required.",
+            );
+          }
+          return fn();
+        },
+        mode,
+      ),
+    );
+  const queuedId = (m: DeliveryMessage) =>
+    makeId(m, lifecycle.current(m.conversationId).state.generation);
   const commitEntry = async (input: {
     readonly entry: SessionEntry;
     readonly expectedRevision?: number;
@@ -200,24 +235,31 @@ export const createSecureMessagingClient = (
       const sealedState = await options.provider.sealConversationState(
         entry.session,
       );
+      const row = {
+        conversationId,
+        revision,
+        sealedState,
+        securityMode: options.policy.securityMode,
+        status: entry.status,
+      };
+      await lifecycle.check(conversationId, "commit");
+      const claim = lifecycle.current(conversationId);
+      claim.uncertain = true;
       const committed = await store.commit({
-        conversation: {
-          conversationId,
-          revision,
-          sealedState,
-          securityMode: options.policy.securityMode,
-          status: entry.status,
-        },
+        conversation: row,
         ...(input.expectedRevision === undefined
           ? {}
           : { expectedRevision: input.expectedRevision }),
         ...(input.inbound === undefined ? {} : { inbound: input.inbound }),
         ...(input.outbox === undefined ? {} : { outbox: input.outbox }),
       });
+      if (committed === "state-conflict" || committed === "replay-conflict")
+        claim.uncertain = false;
       if (committed !== "committed")
         throw new SecureMessagingProtocolError(
           `Atomic conversation commit failed with ${committed}; reload is required.`,
         );
+      await lifecycle.committed(row, entry.session.epoch);
       entry.revision = revision;
     } catch (error) {
       await discardEntry(conversationId, entry);
@@ -244,7 +286,27 @@ export const createSecureMessagingClient = (
         "Provider state belongs to another conversation.",
       );
     }
+    try {
+      if (
+        !(await input.session.members()).some(
+          (m) => m.credential.deviceId === options.deviceCredential.deviceId,
+        )
+      )
+        throw new SecureMessagingProtocolError(
+          "Local device is not a current member.",
+        );
+      if (
+        input.expectedRevision !== undefined &&
+        input.session.epoch !==
+          lifecycle.current(input.conversationId).state.epoch
+      )
+        throw new SecureMessagingProtocolError("Conversation epoch mismatch.");
+    } catch (error) {
+      await input.session.close();
+      throw error;
+    }
     const entry: SessionEntry = {
+      generation: lifecycle.current(input.conversationId).state.generation,
       revision: input.expectedRevision ?? 0,
       session: input.session,
       status: input.status ?? "active",
@@ -287,21 +349,6 @@ export const createSecureMessagingClient = (
       });
     });
 
-  const registerConversation = async (
-    conversationId: string,
-    sealedState: Uint8Array,
-  ): Promise<void> =>
-    withConversationLock(conversationId, async () => {
-      if (sessions.has(conversationId))
-        throw new SecureMessagingConfigurationError(
-          `Conversation ${conversationId} is already registered.`,
-        );
-      await attachSession({
-        conversationId,
-        session: await options.provider.restoreConversation({ sealedState }),
-      });
-    });
-
   const loadConversation = async (conversationId: string): Promise<void> =>
     withConversationLock(conversationId, async () => {
       if (sessions.has(conversationId))
@@ -335,7 +382,7 @@ export const createSecureMessagingClient = (
     flush: drain,
     deliver: deliverEntries,
     reviewOutbox,
-  } = createDispatch(options, store, delivery, now);
+  } = createDispatch(options, store, delivery, now, lifecycle);
   const flushOutbox = (limit?: number) => drain(limit);
   const send = async (input: SecureMessagingSendInput) => {
     const outbox = await withConversationLock(
@@ -367,6 +414,15 @@ export const createSecureMessagingClient = (
     input: SecureMessagingSendInput,
   ): Promise<SecureMessagingOutboxEntry> => {
     const currentTime = now();
+    if (
+      input.recipientDeviceId !== undefined &&
+      !(await entry.session.members()).some(
+        (m) => m.credential.deviceId === input.recipientDeviceId,
+      )
+    )
+      throw new SecureMessagingProtocolError(
+        "Recipient is not a current member.",
+      );
     if (
       input.plaintext.length === 0 ||
       input.plaintext.length > options.policy.maximumMessageBytes ||
@@ -791,12 +847,22 @@ export const createSecureMessagingClient = (
         throw new SecureMessagingProtocolError(
           `Conversation ${conversationId} does not have a pending invitation.`,
         );
+      const x = lifecycle.current(conversationId);
+      x.uncertain = true;
       if (!(await store.removeConversation(conversationId, entry.revision))) {
         await discardEntry(conversationId, entry);
         throw new SecureMessagingProtocolError(
           "Pending invitation changed concurrently; reload is required.",
         );
       }
+      x.state = {
+        generation: crypto.randomUUID(),
+        epoch: 0,
+        revision: 0,
+        stateDigest: "",
+        revoked: false,
+      };
+      x.uncertain = false;
       await discardEntry(conversationId, entry);
     });
 
@@ -1013,85 +1079,93 @@ export const createSecureMessagingClient = (
               `Welcome message ${frame.id} violates time policy.`,
             );
           const frameDigest = await digest(deliveryMessage.bytes);
-          await withConversationLock(frame.conversationId, async () => {
-            const inbound: SecureMessagingInboundReceipt = {
-              conversationId: frame.conversationId,
-              digest: frameDigest,
-              expiresAt: frame.expiresAt,
-              messageId: frame.id,
-            };
-            const replay = await store.inspectInbound(inbound);
-            if (replay === "duplicate") {
-              duplicates.push(frame.id);
-              return;
-            }
-            if (replay === "conflict")
-              throw new SecureMessagingProtocolError(
-                `Message identifier ${frame.id} was reused with different bytes.`,
-              );
-            if (sessions.has(frame.conversationId))
-              throw new SecureMessagingProtocolError(
-                `Conversation ${frame.conversationId} is already registered.`,
-              );
-            const session = await options.provider.joinConversation({
-              credential: options.deviceCredential,
-              expectedSecurityMode: options.policy.securityMode,
-              welcome: frame.welcomeBytes,
-            });
-            try {
-              requireMessagingSessionMode(session, options.policy.securityMode);
-            } catch (error) {
-              await session.close();
-              throw error;
-            }
-            let members: Awaited<ReturnType<MessagingSession["members"]>>;
-            let disposition: Awaited<
-              ReturnType<
-                SecureMessagingClientOptions["membershipPolicy"]["reviewInvitation"]
-              >
-            >;
-            try {
-              members = await session.members();
-              disposition = await options.membershipPolicy.reviewInvitation({
+          await withConversationLock(
+            frame.conversationId,
+            async () => {
+              const inbound: SecureMessagingInboundReceipt = {
                 conversationId: frame.conversationId,
-                members: members.map(({ credential }) => credential),
-                target: options.deviceCredential,
-              });
-            } catch (error) {
-              await session.close().catch(() => undefined);
-              throw error;
-            }
-            if (
-              disposition !== "accept" &&
-              disposition !== "pending" &&
-              disposition !== "reject"
-            ) {
-              await session.close();
-              throw new SecureMessagingProtocolError(
-                `Membership policy returned an invalid disposition for Welcome ${frame.id}.`,
-              );
-            }
-            if (disposition === "reject") {
-              await session.close();
-              const recorded = await store.recordInbound(inbound);
-              if (recorded === "conflict")
+                digest: frameDigest,
+                expiresAt: frame.expiresAt,
+                messageId: frame.id,
+              };
+              const replay = await store.inspectInbound(inbound);
+              if (replay === "duplicate") {
+                duplicates.push(frame.id);
+                return;
+              }
+              if (replay === "conflict")
                 throw new SecureMessagingProtocolError(
                   `Message identifier ${frame.id} was reused with different bytes.`,
                 );
-              if (recorded === "duplicate") duplicates.push(frame.id);
-              else rejected.push(frame.id);
-              return;
-            }
-            await attachSession({
-              conversationId: frame.conversationId,
-              inbound,
-              session,
-              status:
-                disposition === "accept" ? "active" : "pending-invitation",
-            });
-            if (disposition === "accept") joined.push(frame.conversationId);
-            else pendingInvitations.push(frame.conversationId);
-          });
+              if (sessions.has(frame.conversationId))
+                throw new SecureMessagingProtocolError(
+                  `Conversation ${frame.conversationId} is already registered.`,
+                );
+              await lifecycle.join(frame.conversationId, frameDigest);
+              const session = await options.provider.joinConversation({
+                credential: options.deviceCredential,
+                expectedSecurityMode: options.policy.securityMode,
+                welcome: frame.welcomeBytes,
+              });
+              try {
+                requireMessagingSessionMode(
+                  session,
+                  options.policy.securityMode,
+                );
+              } catch (error) {
+                await session.close();
+                throw error;
+              }
+              let members: Awaited<ReturnType<MessagingSession["members"]>>;
+              let disposition: Awaited<
+                ReturnType<
+                  SecureMessagingClientOptions["membershipPolicy"]["reviewInvitation"]
+                >
+              >;
+              try {
+                members = await session.members();
+                disposition = await options.membershipPolicy.reviewInvitation({
+                  conversationId: frame.conversationId,
+                  members: members.map(({ credential }) => credential),
+                  target: options.deviceCredential,
+                });
+              } catch (error) {
+                await session.close().catch(() => undefined);
+                throw error;
+              }
+              if (
+                disposition !== "accept" &&
+                disposition !== "pending" &&
+                disposition !== "reject"
+              ) {
+                await session.close();
+                throw new SecureMessagingProtocolError(
+                  `Membership policy returned an invalid disposition for Welcome ${frame.id}.`,
+                );
+              }
+              if (disposition === "reject") {
+                await session.close();
+                const recorded = await store.recordInbound(inbound);
+                if (recorded === "conflict")
+                  throw new SecureMessagingProtocolError(
+                    `Message identifier ${frame.id} was reused with different bytes.`,
+                  );
+                if (recorded === "duplicate") duplicates.push(frame.id);
+                else rejected.push(frame.id);
+                return;
+              }
+              await attachSession({
+                conversationId: frame.conversationId,
+                inbound,
+                session,
+                status:
+                  disposition === "accept" ? "active" : "pending-invitation",
+              });
+              if (disposition === "accept") joined.push(frame.conversationId);
+              else pendingInvitations.push(frame.conversationId);
+            },
+            "join",
+          );
           continue;
         }
         if (
@@ -1179,6 +1253,17 @@ export const createSecureMessagingClient = (
                 result.message.plaintext.fill(0);
               throw error;
             }
+            if (
+              result?.kind === "membership-change" &&
+              !(await entry.session.members()).some(
+                (m) =>
+                  m.credential.deviceId === options.deviceCredential.deviceId,
+              )
+            ) {
+              await lifecycle.retire(deliveryMessage.conversationId);
+              events.push(result);
+              return;
+            }
             let responseEntries: readonly SecureMessagingOutboxEntry[] = [];
             if (result?.kind === "application") {
               let response: readonly SecureMessagingApplicationReply[] = [];
@@ -1199,6 +1284,8 @@ export const createSecureMessagingClient = (
                   },
                   now,
                   options.policy.maximumMessageBytes,
+                  () =>
+                    lifecycle.check(deliveryMessage.conversationId, "handle"),
                 );
                 if (
                   response.length > MAXIMUM_HANDLER_REPLIES ||
@@ -1300,7 +1387,7 @@ export const createSecureMessagingClient = (
   return Object.freeze({
     acceptInvitation,
     closeConversation: async (conversationId) =>
-      withConversationLock(conversationId, async () => {
+      serialize(conversationId, async () => {
         const entry = requireEntry(conversationId);
         await entry.session.close();
         sessions.delete(conversationId);
@@ -1314,11 +1401,15 @@ export const createSecureMessagingClient = (
     receiveAndHandle,
     recoverMember,
     rejectInvitation,
-    registerConversation,
+    inspectConversation: lifecycle.inspect,
+    reviewConversation: (r) =>
+      serialize(r.conversationId, () => lifecycle.review(r)),
     removeMembers,
     sealConversation: async (conversationId) =>
-      options.provider.sealConversationState(
-        requireEntry(conversationId).session,
+      withConversationLock(conversationId, () =>
+        options.provider.sealConversationState(
+          requireEntry(conversationId).session,
+        ),
       ),
     send,
     selfUpdate,

@@ -177,16 +177,8 @@ describe("secure messaging client", () => {
     await expect(capture(surface.client)).rejects.toThrow("reused");
   });
 
-  test("rejects restored state for another conversation", async () => {
-    const surface = createSurface();
-    await expect(
-      surface.client.registerConversation(
-        "expected",
-        new TextEncoder().encode("different"),
-      ),
-    ).rejects.toThrow("another conversation");
-  });
-
+  test("snapshot import is unavailable", () =>
+    expect(createSurface().client).not.toHaveProperty("registerConversation"));
   test("fails closed on excessive sender clock lead", async () => {
     const surface = createSurface();
     await surface.client.createConversation("conversation-1");
@@ -224,7 +216,7 @@ describe("secure messaging client", () => {
 
     surface.setDeliveryFailure(false);
     expect(await surface.client.flushOutbox()).toEqual({
-      delivered: [expect.stringMatching(/^v2[.]/)],
+      delivered: [expect.stringMatching(/^v3[.]/)],
       blocked: [],
       hasMore: false,
     });

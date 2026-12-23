@@ -1,6 +1,6 @@
 {
   "name": "@absolutejs/secure-messaging",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Provider-neutral secure conversation orchestration for AbsoluteJS E2EE providers and untrusted delivery services.",
   "type": "module",
   "license": "Apache-2.0",
@@ -57,13 +57,13 @@
     "prepublishOnly": "bun run check:package"
   },
   "dependencies": {
-    "@absolutejs/e2ee": "0.8.1",
+    "@absolutejs/e2ee": "0.8.2",
     "@absolutejs/manifest": "^0.10.0",
     "typebox": "^1.4.8"
   },
   "devDependencies": {
     "@absolutejs/changelog": "^0.10.6",
-    "@absolutejs/e2ee-mls": "0.5.0",
+    "@absolutejs/e2ee-mls": "0.6.1",
     "@absolutejs/health": "0.7.0",
     "@absolutejs/secure-transfer": "0.3.2",
     "@types/bun": "^1.3.14",

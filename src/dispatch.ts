@@ -1,3 +1,4 @@
+import type { createLifecycle } from "./lifecycle";
 import type { DeliveryMessage, DeliveryService } from "@absolutejs/e2ee";
 import {
   decodeSecureMessagingFrame,
@@ -141,6 +142,7 @@ export async function handleApplication(
   scope: WriteScope,
   now: () => number,
   max: number,
+  checkCurrent: () => Promise<void>,
 ) {
   try {
     requireHandler(h);
@@ -148,7 +150,11 @@ export async function handleApplication(
     const fresh = () =>
       check(Number.isSafeInteger(now()) && now() < scope.expiresAt);
     fresh();
-    if (h.kind === "read-only") return await handle(input);
+    if (h.kind === "read-only") {
+      await checkCurrent();
+      fresh();
+      return await handle(input);
+    }
     const { authorize, ledger } = h;
     const fingerprint = await hash(["messaging.handler.v1", scope]);
     const businessKey = await hash([
@@ -192,6 +198,9 @@ export async function handleApplication(
             current.expiresAt > now() &&
             grant.expiresAt > now(),
         );
+        await checkCurrent();
+        fresh();
+        check(grant.expiresAt > now() && current.expiresAt > now());
         const answers = await handle(input);
         try {
           check(Array.isArray(answers) && answers.length <= 16);
@@ -268,21 +277,33 @@ async function identity(message: DeliveryMessage) {
     content,
   ]);
 }
-export const queuedId = async (message: DeliveryMessage) =>
-  "v2." + (await identity(message));
+export const queuedId = async (message: DeliveryMessage, generation: string) =>
+  "v3." + generation + "." + (await identity(message));
 type Block =
-  "expired" | "denied" | "invalid" | "checking" | "sending" | "interrupted";
+  | "obsolete"
+  | "expired"
+  | "denied"
+  | "invalid"
+  | "checking"
+  | "sending"
+  | "interrupted";
 export type MessagingBlock = {
   queueId: string;
   reviewId: string;
   reason: Block;
 };
-type State = { phase: Block | "ready" | "done"; token: string; at: number };
+type State = {
+  attempted?: boolean;
+  phase: Block | "ready" | "done";
+  token: string;
+  at: number;
+};
 export function createDispatch(
   options: SecureMessagingClientOptions,
   store: SecureMessagingStore,
   delivery: DeliveryService,
   now: () => number,
+  lifecycle: ReturnType<typeof createLifecycle>,
 ) {
   const guard = options.deliveryGuard;
   if (
@@ -302,10 +323,12 @@ export function createDispatch(
   async function describe({ message: m, queueId }: SecureMessagingOutboxEntry) {
     const digest = await identity(m);
     let expiresAt = 0;
-    let metadata = {};
+    let metadata: Partial<Dispatch> = {};
     try {
       check(
-        queueId === "v2." + digest &&
+        /^v3\.[a-f0-9-]{36}\./.test(queueId) &&
+          queueId.split(".").length === 3 &&
+          queueId.endsWith("." + digest) &&
           m.bytes.length <= options.policy.maximumFrameBytes,
       );
       const f =
@@ -355,7 +378,12 @@ export function createDispatch(
   ) => {
     const at = now();
     check(Number.isSafeInteger(at));
-    const next = JSON.stringify({ phase, token: crypto.randomUUID(), at });
+    const next = JSON.stringify({
+      phase,
+      token: crypto.randomUUID(),
+      at,
+      attempted: phase === "sending" || read(old).attempted === true,
+    });
     check((await store.changeDispatch(key, old, next, audit)) === true);
     return next;
   };
@@ -369,6 +397,7 @@ export function createDispatch(
           "ready",
           "checking",
           "sending",
+          "obsolete",
           "expired",
           "invalid",
           "denied",
@@ -393,60 +422,97 @@ export function createDispatch(
         (only && !only.has(m.conversationId))
       )
         continue;
-      const ctx = await describe(e);
-      let old = await store.getDispatch(key);
-      let state = read(old);
-      if (state.phase === "done") {
-        await store.removeOutbox([key]);
-        continue;
-      }
-      if (
-        state.phase === "ready" ||
-        (state.phase === "sending" && now() - state.at >= 60000)
-      ) {
-        old = await change(key, old, "checking");
-        let reason: Block | undefined;
-        if (!ctx.expiresAt) reason = "invalid";
-        else if (ctx.expiresAt <= now()) reason = "expired";
-        else {
-          try {
-            if ((await authorize({ ...ctx })) !== true) reason = "denied";
-          } catch {
-            reason = "denied";
-          }
-          if (ctx.expiresAt <= now()) reason = "expired";
-        }
-        if (reason) old = await change(key, old, reason);
-        else {
-          old = await change(key, old, "sending");
-          if (ctx.expiresAt <= now() || !Number.isSafeInteger(now()))
-            old = await change(key, old, "expired");
-          else {
-            try {
-              await delivery.send([structuredClone(m)]);
-            } catch {
-              await change(key, old, "ready");
-              throw new SecureMessagingProtocolError(
-                "Delivery uncertain. The exact frame remains queued.",
-              );
-            }
-            await change(key, old, "done");
+      await lifecycle.run(
+        m.conversationId,
+        async () => {
+          const ctx = await describe(e);
+          let old = await store.getDispatch(key);
+          let state = read(old);
+          if (state.phase === "done") {
             await store.removeOutbox([key]);
-            delivered.push(key);
-            continue;
+            return;
           }
-        }
-        state = read(old);
-      }
-      stopped.add(m.conversationId);
-      blocked.push({
-        queueId: key,
-        reviewId: state.token,
-        reason:
-          state.phase === "checking" && now() - state.at >= 60000
-            ? "interrupted"
-            : (state.phase as Block),
-      });
+          const life = lifecycle.current(m.conversationId).state;
+          const stale =
+            life.revoked ||
+            !life.revision ||
+            key.split(".")[1] !== life.generation ||
+            (m.kind === "application" && ctx.securityEpoch !== life.epoch);
+          if (
+            (state.phase === "denied" &&
+              !state.attempted &&
+              m.kind === "application" &&
+              (stale || ctx.expiresAt <= now())) ||
+            state.phase === "ready" ||
+            (state.phase === "sending" && now() - state.at >= 60000)
+          ) {
+            old = await change(key, old, "checking");
+            let reason: Block | undefined;
+            if (!ctx.expiresAt) reason = "invalid";
+            else if (stale) reason = "obsolete";
+            else if (ctx.expiresAt <= now()) reason = "expired";
+            else {
+              try {
+                if ((await authorize({ ...ctx })) !== true) reason = "denied";
+                else await lifecycle.check(m.conversationId, "dispatch");
+              } catch {
+                reason = "denied";
+              }
+              if (ctx.expiresAt <= now()) reason = "expired";
+            }
+            if (
+              (reason === "expired" || reason === "obsolete") &&
+              m.kind === "application" &&
+              !state.attempted
+            ) {
+              await change(
+                key,
+                old,
+                "done",
+                JSON.stringify({
+                  action: "discard-never-sent",
+                  reason,
+                  at: now(),
+                  queueId: key,
+                }),
+              );
+              await store.removeOutbox([key]);
+              return;
+            }
+            if (reason) old = await change(key, old, reason);
+            else {
+              old = await change(key, old, "sending");
+              if (ctx.expiresAt <= now() || !Number.isSafeInteger(now()))
+                old = await change(key, old, "expired");
+              else {
+                try {
+                  await delivery.send([structuredClone(m)]);
+                } catch {
+                  await change(key, old, "ready");
+                  throw new SecureMessagingProtocolError(
+                    "Delivery uncertain. The exact frame remains queued.",
+                  );
+                }
+                await change(key, old, "done");
+                await store.removeOutbox([key]);
+                delivered.push(key);
+                return;
+              }
+            }
+            state = read(old);
+          }
+          stopped.add(m.conversationId);
+          blocked.push({
+            queueId: key,
+            reviewId: state.token,
+            reason:
+              state.phase === "checking" && now() - state.at >= 60000
+                ? "interrupted"
+                : (state.phase as Block),
+          });
+        },
+        "dispatch",
+      );
     }
     return {
       delivered,
@@ -467,12 +533,14 @@ export function createDispatch(
       (await store.listOutbox(1000)).find((x) => x.queueId === r.queueId),
     );
     if (!e) throw new SecureMessagingProtocolError("Missing queued message.");
+
     const ctx = await describe(e);
     const old = await store.getDispatch(r.queueId),
       state = read(old);
     check(
-      state.token === r.reviewId &&
-        (["invalid", "denied", "expired"].includes(state.phase) ||
+      !(state.phase === "obsolete" && r.decision === "release") &&
+        state.token === r.reviewId &&
+        (["obsolete", "invalid", "denied", "expired"].includes(state.phase) ||
           (state.phase === "checking" && now() - state.at >= 60000)),
     );
     const consent = await review({ ...r, ...ctx });

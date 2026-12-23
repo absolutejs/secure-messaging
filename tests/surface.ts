@@ -30,6 +30,10 @@ export const credential: LocalDeviceCredential = {
 export const createSurface = (
   invitationDisposition: SecureMessagingInvitationDisposition = "accept",
 ) => {
+  let device = true,
+    permitJoin = false,
+    stopped = false;
+  const audit: string[] = [];
   let permission = true;
   let failAck = false;
   let currentTime = 1_000;
@@ -87,8 +91,9 @@ export const createSurface = (
   const journal = new Map<string, string>();
   const store: SecureMessagingStore = {
     getDispatch: async (key) => journal.get(key) ?? null,
-    changeDispatch: async (key, expected, value) => {
+    changeDispatch: async (key, expected, value, record) => {
       if ((journal.get(key) ?? null) !== expected) return false;
+      if (record) audit.push(record);
       journal.set(key, value);
       return true;
     },
@@ -226,6 +231,15 @@ export const createSurface = (
   const restart = () =>
     createSecureMessagingClient({
       delivery: { ...delivery, durableDeduplication: true as const },
+      lifecycle: {
+        verifyRejoin: async () => permitJoin,
+        authorize: async () => device,
+        review: async () => ({
+          allowed: true as const,
+          actorId: "operator",
+          ...(stopped ? { workerStopped: true as const } : {}),
+        }),
+      },
       deliveryGuard: {
         tenantId: "test",
         authorize: async () => permission,
@@ -253,6 +267,10 @@ export const createSurface = (
       store,
     });
   return {
+    audit,
+    setJoin: (v: boolean) => (permitJoin = v),
+    setStopped: (v: boolean) => (stopped = v),
+    setDevice: (v: boolean) => (device = v),
     setPermission: (allowed: boolean) => (permission = allowed),
     setAckFailure: (fail: boolean) => (failAck = fail),
     acknowledgements,

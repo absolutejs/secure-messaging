@@ -1,3 +1,4 @@
+import type { ConversationAuthority, ConversationReview } from "./lifecycle";
 import type {
   MessagingDispatchState,
   MessagingDeliveryGuard,
@@ -146,6 +147,7 @@ export type SecureMessagingInvitationDisposition =
   "accept" | "pending" | "reject";
 
 export type SecureMessagingClientBaseOptions = {
+  readonly lifecycle: ConversationAuthority;
   readonly delivery: DeliveryService & { readonly durableDeduplication: true };
   readonly deliveryGuard: MessagingDeliveryGuard;
   readonly deviceCredential: LocalDeviceCredential;
@@ -296,10 +298,15 @@ export type SecureMessagingClient = {
     input: SecureMessagingRemoveInput,
   ) => Promise<SecureMessagingMembershipDeliveryResult>;
   readonly publishKeyPackage: (expiresAt: number) => Promise<string>;
-  readonly registerConversation: (
-    conversationId: string,
-    sealedState: Uint8Array,
-  ) => Promise<void>;
+  readonly inspectConversation: (conversationId: string) => Promise<{
+    generation: string;
+    claim?: string;
+    revision: number;
+    stateDigest: string;
+    epoch: number;
+    revoked: boolean;
+  } | null>;
+  readonly reviewConversation: (review: ConversationReview) => Promise<void>;
   readonly sealConversation: (conversationId: string) => Promise<Uint8Array>;
   readonly send: (
     input: SecureMessagingSendInput,

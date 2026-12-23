@@ -220,6 +220,11 @@ test("orchestrates a durable MLS invitation and bidirectional messaging", async 
   let id = 0;
   const common = {
     delivery: { ...delivery, durableDeduplication: true as const },
+    lifecycle: {
+      verifyRejoin: async () => false,
+      authorize: async () => true,
+      review: async () => undefined,
+    },
     deliveryGuard: {
       tenantId: "test",
       authorize: async () => true,
@@ -411,17 +416,17 @@ test("orchestrates a durable MLS invitation and bidirectional messaging", async 
     },
   };
   const replacementBytes = encodeSecureTransferReplacement(replacementPayload);
-  const removedDelivery = await alice.send({
-    conversationId: "conversation-1",
-    expectedSecurityEpoch: recovery.epoch,
-    id: "post-removal-message",
-    plaintext: replacementBytes,
-    purpose: "secure-transfer.replacement",
-    recipientDeviceId: "bob-laptop",
-    ttlMs: 30_000,
-  });
-  expect(removedDelivery.securityEpoch).toBe(recovery.epoch);
-  await expect(capture(restoredBob)).rejects.toThrow();
+  await expect(
+    alice.send({
+      conversationId: "conversation-1",
+      expectedSecurityEpoch: recovery.epoch,
+      id: "post-removal-message",
+      plaintext: replacementBytes,
+      purpose: "secure-transfer.replacement",
+      recipientDeviceId: "bob-laptop",
+      ttlMs: 30_000,
+    }),
+  ).rejects.toThrow("current member");
 
   await alice.send({
     conversationId: "conversation-1",

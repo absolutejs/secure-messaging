@@ -11,6 +11,7 @@ export const manifest = defineManifest<{
   discovery: {
     audiences: ["app-developers", "security-teams", "agent-hosts"],
     intents: [
+      "review abandoned conversation claims and revoke device sessions",
       "orchestrate an end-to-end encrypted conversation",
       "invite a verified device with a mode-bound MLS Welcome",
       "hold or reject an unsolicited encrypted-group invitation",

@@ -266,7 +266,9 @@ export const createSecureMessagingHealthChecks = (
           if (value === null) return false;
           const state = JSON.parse(value);
           return (
-            ["expired", "denied", "invalid"].includes(state.phase) ||
+            ["obsolete", "expired", "denied", "invalid"].includes(
+              state.phase,
+            ) ||
             (state.phase === "checking" && at - state.at >= 60000)
           );
         }).length;

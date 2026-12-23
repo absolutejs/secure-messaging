@@ -6,3 +6,5 @@ export type * from "./types";
 export { SECURE_MESSAGING_FRAME_CONTRACT } from "./types";
 
 export type * from "./dispatch";
+
+export type { ConversationAuthority, ConversationReview } from "./lifecycle";
