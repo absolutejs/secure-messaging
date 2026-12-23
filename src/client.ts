@@ -1,3 +1,4 @@
+import { publicCredential } from "./directory";
 import { createLifecycle } from "./lifecycle";
 import {
   createDispatch,
@@ -141,6 +142,41 @@ export const createSecureMessagingClient = (
     "directory",
     options.keyPackageDirectory,
   );
+  const actor = keyPackageDirectory.actor;
+  if (
+    !actor ||
+    actor.deviceId !== options.deviceCredential.deviceId ||
+    actor.identityId !== options.deviceCredential.identityId ||
+    actor.revision !== options.enrollmentRevision ||
+    !Number.isSafeInteger(actor.revision) ||
+    actor.revision < 1 ||
+    keyPackageDirectory.tenantId !== options.deliveryGuard.tenantId ||
+    !(
+      keyPackageDirectory.durability === "durable" ||
+      (keyPackageDirectory.durability === "synthetic" &&
+        options.syntheticDirectory === true)
+    ) ||
+    [
+      keyPackageDirectory.check,
+      keyPackageDirectory.claim,
+      keyPackageDirectory.recheck,
+      keyPackageDirectory.finish,
+      keyPackageDirectory.lookup,
+      keyPackageDirectory.publish,
+      keyPackageDirectory.dispatch,
+    ].some((x) => typeof x !== "function")
+  )
+    throw new SecureMessagingConfigurationError(
+      "A scoped enrollment directory is required",
+    );
+  const checkRoster = async (entry: SessionEntry) =>
+    keyPackageDirectory.check(
+      publicCredential(options.deviceCredential),
+      entry.session.conversationId,
+      (await entry.session.members()).map((m) =>
+        publicCredential(m.credential),
+      ),
+    );
   const sessions = new Map<string, SessionEntry>();
   const serialize = createConversationLock();
   const now = options.now ?? Date.now;
@@ -224,6 +260,7 @@ export const createSecureMessagingClient = (
     makeId(m, lifecycle.current(m.conversationId).state.generation);
   const commitEntry = async (input: {
     readonly entry: SessionEntry;
+    readonly beforeCommit?: () => Promise<void>;
     readonly expectedRevision?: number;
     readonly inbound?: SecureMessagingInboundReceipt;
     readonly outbox?: readonly SecureMessagingOutboxEntry[];
@@ -242,7 +279,37 @@ export const createSecureMessagingClient = (
         securityMode: options.policy.securityMode,
         status: entry.status,
       };
+      if (input.outbox?.length) {
+        const roster = (await entry.session.members()).map((m) =>
+          publicCredential(m.credential),
+        );
+        for (const { message, queueId } of input.outbox) {
+          const recipients =
+            message.kind === "application"
+              ? roster
+              : roster.filter((c) => c.deviceId === message.recipientDeviceId);
+          if (!recipients.length)
+            throw new SecureMessagingProtocolError(
+              "Missing recipient enrollment",
+            );
+          const bound = await keyPackageDirectory.check(
+            publicCredential(options.deviceCredential),
+            conversationId,
+            recipients,
+          );
+          const k = "enrollment." + queueId,
+            v = JSON.stringify(bound);
+          if (
+            !(await store.changeDispatch(k, null, v)) &&
+            (await store.getDispatch(k)) !== v
+          )
+            throw new SecureMessagingProtocolError(
+              "Enrollment binding conflict",
+            );
+        }
+      }
       await lifecycle.check(conversationId, "commit");
+      await input.beforeCommit?.();
       const claim = lifecycle.current(conversationId);
       claim.uncertain = true;
       const committed = await store.commit({
@@ -455,6 +522,7 @@ export const createSecureMessagingClient = (
       securityEpoch: entry.session.epoch,
       senderDeviceId: options.deviceCredential.deviceId,
     });
+    await checkRoster(entry);
     return persistMutation(input.conversationId, entry, async () => {
       const protectedMessage = await entry.session.protect(input.plaintext, {
         conversationId: input.conversationId,
@@ -504,17 +572,28 @@ export const createSecureMessagingClient = (
       throw new SecureMessagingProtocolError(
         "KeyPackage expiry violates messaging policy.",
       );
+    await keyPackageDirectory.check(publicCredential(options.deviceCredential));
     const keyPackage = await options.provider.createKeyPackage({
       credential: options.deviceCredential,
       expiresAt,
     });
-    await keyPackageDirectory.publish(keyPackage);
+    if (
+      !sameCredential(keyPackage.credential, options.deviceCredential) ||
+      keyPackage.expiresAt > expiresAt ||
+      keyPackage.expiresAt <= now()
+    )
+      throw new SecureMessagingProtocolError("Invalid published package");
+    await keyPackageDirectory.publish({
+      ...keyPackage,
+      credential: publicCredential(keyPackage.credential),
+    });
     return keyPackage.id;
   };
 
   const invite = async (
     input: SecureMessagingInviteInput,
   ): Promise<SecureMessagingMembershipDeliveryResult> => {
+    input = structuredClone(input);
     const built = await withConversationLock(
       input.conversationId,
       async (): Promise<{
@@ -526,109 +605,158 @@ export const createSecureMessagingClient = (
           "Invitation",
         );
         const entry = requireActiveEntry(input.conversationId);
-        const keyPackage = await keyPackageDirectory.claim(input.identityId);
-        if (keyPackage === undefined)
-          throw new SecureMessagingProtocolError(
-            `No KeyPackage is available for identity ${input.identityId}.`,
-          );
+        const target = {
+          identityId: input.identityId,
+          deviceId: input.deviceId,
+          revision: input.enrollmentRevision,
+        };
+        const candidate = await keyPackageDirectory.lookup(target);
         if (
-          keyPackage.credential.identityId !== input.identityId ||
-          keyPackage.expiresAt <= currentTime
+          candidate.identityId !== target.identityId ||
+          candidate.deviceId !== target.deviceId
         )
-          throw new SecureMessagingProtocolError(
-            "Claimed KeyPackage identity or expiry is invalid.",
-          );
+          throw new SecureMessagingProtocolError("Invalid enrollment");
         const priorMembers = await entry.session.members();
         if (
           !(await options.membershipPolicy.authorize({
             action: "invite",
             conversationId: input.conversationId,
             members: priorMembers.map(({ credential }) => credential),
-            target: keyPackage.credential,
+            target: structuredClone(candidate),
           }))
         )
           throw new SecureMessagingProtocolError(
             `Membership policy rejected invitation for ${input.identityId}.`,
           );
-        return persistMutation(input.conversationId, entry, async () => {
-          const membership = await entry.session.addMembers([keyPackage]);
-          const entries: SecureMessagingOutboxEntry[] = [];
-          for (const welcome of membership.welcomes) {
-            const id = idFactory();
-            const message: DeliveryMessage = {
-              bytes: encodeSecureMessagingWelcomeFrame({
-                contract: SECURE_MESSAGING_FRAME_CONTRACT,
-                conversationId: input.conversationId,
-                createdAt: currentTime,
-                expiresAt,
-                id,
-                kind: "welcome",
-                recipientDeviceId: welcome.deviceId,
-                securityMode: options.policy.securityMode,
-                welcomeBytes: welcome.bytes,
-              }),
-              conversationId: input.conversationId,
-              id,
-              kind: "welcome",
-              recipientDeviceId: welcome.deviceId,
-            };
-            entries.push({
-              message,
-              queueId: await queuedId(message),
-            });
-          }
-          for (const handshake of membership.handshake) {
-            for (const member of priorMembers) {
-              if (
-                member.credential.deviceId === options.deviceCredential.deviceId
-              )
-                continue;
-              const id = idFactory();
-              const message: DeliveryMessage = {
-                bytes: encodeSecureMessagingFrame({
-                  authenticatedContext: handshake.authenticatedContext,
-                  contract: SECURE_MESSAGING_FRAME_CONTRACT,
-                  createdAt: currentTime,
-                  expiresAt,
-                  id,
-                  kind: "commit",
-                  protectedBytes: handshake.bytes,
-                  protocol: handshake.protocol,
-                }),
-                conversationId: input.conversationId,
-                id,
-                kind: "commit",
-                recipientDeviceId: member.credential.deviceId,
-              };
-              entries.push({
-                message,
-                queueId: await queuedId(message),
-              });
-            }
-          }
-          if (entries.length === 0)
-            throw new SecureMessagingProtocolError(
-              "Provider did not produce membership delivery messages.",
-            );
+        await lifecycle.check(input.conversationId);
+        const { claim, keyPackage } = await keyPackageDirectory.claim({
+          conversationId: input.conversationId,
+          target,
+          action: "invite",
+          lost: [],
+        });
+        const verify = async () => {
+          await lifecycle.check(input.conversationId);
+          await keyPackageDirectory.recheck(claim);
+          const at = now();
           if (
-            entries.some(
-              ({ message }) =>
-                message.bytes.length > options.policy.maximumFrameBytes,
-            )
+            !Number.isSafeInteger(at) ||
+            at >= expiresAt ||
+            !Number.isSafeInteger(keyPackage.expiresAt) ||
+            keyPackage.expiresAt <= at ||
+            !sameCredential(keyPackage.credential, candidate) ||
+            claim.packageId !== keyPackage.id
           )
             throw new SecureMessagingProtocolError(
-              "Encoded membership frame exceeds the frame limit.",
+              "Package or approval no longer valid",
             );
-          await commitEntry({
+        };
+        let committed = false;
+        try {
+          await verify();
+          const result = await persistMutation(
+            input.conversationId,
             entry,
-            expectedRevision: entry.revision,
-            outbox: entries,
-          });
-          return Object.freeze({
-            entries: Object.freeze(entries),
-            epoch: membership.epoch,
-          });
-        });
+            async () => {
+              const membership = await entry.session.addMembers([keyPackage]);
+              if (
+                membership.welcomes.length !== 1 ||
+                membership.welcomes[0]?.deviceId !== target.deviceId
+              )
+                throw new SecureMessagingProtocolError(
+                  "Unexpected invitation recipient",
+                );
+              const entries: SecureMessagingOutboxEntry[] = [];
+              for (const welcome of membership.welcomes) {
+                const id = idFactory();
+                const message: DeliveryMessage = {
+                  bytes: encodeSecureMessagingWelcomeFrame({
+                    contract: SECURE_MESSAGING_FRAME_CONTRACT,
+                    conversationId: input.conversationId,
+                    createdAt: currentTime,
+                    expiresAt,
+                    id,
+                    kind: "welcome",
+                    recipientDeviceId: welcome.deviceId,
+                    securityMode: options.policy.securityMode,
+                    welcomeBytes: welcome.bytes,
+                  }),
+                  conversationId: input.conversationId,
+                  id,
+                  kind: "welcome",
+                  recipientDeviceId: welcome.deviceId,
+                };
+                entries.push({
+                  message,
+                  queueId: await queuedId(message),
+                });
+              }
+              for (const handshake of membership.handshake) {
+                for (const member of priorMembers) {
+                  if (
+                    member.credential.deviceId ===
+                    options.deviceCredential.deviceId
+                  )
+                    continue;
+                  const id = idFactory();
+                  const message: DeliveryMessage = {
+                    bytes: encodeSecureMessagingFrame({
+                      authenticatedContext: handshake.authenticatedContext,
+                      contract: SECURE_MESSAGING_FRAME_CONTRACT,
+                      createdAt: currentTime,
+                      expiresAt,
+                      id,
+                      kind: "commit",
+                      protectedBytes: handshake.bytes,
+                      protocol: handshake.protocol,
+                    }),
+                    conversationId: input.conversationId,
+                    id,
+                    kind: "commit",
+                    recipientDeviceId: member.credential.deviceId,
+                  };
+                  entries.push({
+                    message,
+                    queueId: await queuedId(message),
+                  });
+                }
+              }
+              if (entries.length === 0)
+                throw new SecureMessagingProtocolError(
+                  "Provider did not produce membership delivery messages.",
+                );
+              if (
+                entries.some(
+                  ({ message }) =>
+                    message.bytes.length > options.policy.maximumFrameBytes,
+                )
+              )
+                throw new SecureMessagingProtocolError(
+                  "Encoded membership frame exceeds the frame limit.",
+                );
+              await commitEntry({
+                entry,
+                expectedRevision: entry.revision,
+                outbox: entries,
+                beforeCommit: verify,
+              });
+              return Object.freeze({
+                entries: Object.freeze(entries),
+                epoch: membership.epoch,
+              });
+            },
+          );
+
+          committed = true;
+          await keyPackageDirectory.finish(claim.approvalId, "committed");
+          return result;
+        } catch (error) {
+          if (!committed)
+            await keyPackageDirectory
+              .finish(claim.approvalId, "interrupted")
+              .catch(() => {});
+          throw error;
+        }
       },
     );
     return Object.freeze({
@@ -869,6 +997,7 @@ export const createSecureMessagingClient = (
   const recoverMember = async (
     input: SecureMessagingRecoverInput,
   ): Promise<SecureMessagingMembershipDeliveryResult> => {
+    input = structuredClone(input);
     const { request, grant } = input;
     const built = await withConversationLock(
       request.conversationId,
@@ -926,88 +1055,126 @@ export const createSecureMessagingClient = (
           throw new SecureMessagingProtocolError(
             "Membership policy rejected the recovery grant.",
           );
-        const keyPackage = await keyPackageDirectory.claim(
-          request.subjectIdentityId,
-        );
-        if (
-          keyPackage === undefined ||
-          keyPackage.expiresAt <= currentTime ||
-          !sameCredential(keyPackage.credential, request.replacementCredential)
-        )
-          throw new SecureMessagingProtocolError(
-            "No exact, unexpired replacement KeyPackage is available.",
-          );
-        return persistMutation(request.conversationId, entry, async () => {
-          const membership = await entry.session.replaceMembers({
-            add: [keyPackage],
-            removeDeviceIds: request.lostDeviceIds,
-          });
-          if (
-            membership.welcomes.length !== 1 ||
-            membership.welcomes[0]?.deviceId !==
-              request.replacementCredential.deviceId
-          )
-            throw new SecureMessagingProtocolError(
-              "Provider did not produce exactly one replacement Welcome.",
-            );
-          const entries: SecureMessagingOutboxEntry[] = [];
-          const welcome = membership.welcomes[0];
-          const welcomeId = idFactory();
-          const welcomeMessage: DeliveryMessage = {
-            bytes: encodeSecureMessagingWelcomeFrame({
-              contract: SECURE_MESSAGING_FRAME_CONTRACT,
-              conversationId: request.conversationId,
-              createdAt: currentTime,
-              expiresAt,
-              id: welcomeId,
-              kind: "welcome",
-              recipientDeviceId: welcome.deviceId,
-              securityMode: "managed-recovery",
-              welcomeBytes: welcome.bytes,
-            }),
-            conversationId: request.conversationId,
-            id: welcomeId,
-            kind: "welcome",
-            recipientDeviceId: welcome.deviceId,
-          };
-          entries.push({
-            message: welcomeMessage,
-            queueId: await queuedId(welcomeMessage),
-          });
-          entries.push(
-            ...(await buildHandshakeEntries({
-              conversationId: request.conversationId,
-              createdAt: currentTime,
-              expiresAt,
-              membership: { ...membership, welcomes: [] },
-              recipientDeviceIds: members
-                .map(({ credential }) => credential.deviceId)
-                .filter(
-                  (deviceId) =>
-                    deviceId !== options.deviceCredential.deviceId &&
-                    !lost.has(deviceId),
-                ),
-            })),
-          );
-          if (
-            entries.some(
-              ({ message }) =>
-                message.bytes.length > options.policy.maximumFrameBytes,
-            )
-          )
-            throw new SecureMessagingProtocolError(
-              "Encoded recovery frame exceeds the frame limit.",
-            );
-          await commitEntry({
-            entry,
-            expectedRevision: entry.revision,
-            outbox: entries,
-          });
-          return Object.freeze({
-            entries: Object.freeze(entries),
-            epoch: membership.epoch,
-          });
+        const target = {
+          identityId: request.subjectIdentityId,
+          deviceId: request.replacementCredential.deviceId,
+          revision: input.enrollmentRevision,
+        };
+        const candidate = request.replacementCredential;
+        await lifecycle.check(request.conversationId);
+        const { claim, keyPackage } = await keyPackageDirectory.claim({
+          conversationId: request.conversationId,
+          target,
+          action: "recover",
+          lost: lostMembers.map((m) => publicCredential(m.credential)),
+          requestId: request.id,
         });
+        const verify = async () => {
+          await lifecycle.check(request.conversationId);
+          await keyPackageDirectory.recheck(claim);
+          const at = now();
+          if (
+            !Number.isSafeInteger(at) ||
+            at >= Math.min(expiresAt, grant.expiresAt, request.expiresAt) ||
+            !Number.isSafeInteger(keyPackage.expiresAt) ||
+            keyPackage.expiresAt <= at ||
+            !sameCredential(keyPackage.credential, candidate) ||
+            claim.packageId !== keyPackage.id
+          )
+            throw new SecureMessagingProtocolError(
+              "Package or approval no longer valid",
+            );
+        };
+        let committed = false;
+        try {
+          await verify();
+          const result = await persistMutation(
+            request.conversationId,
+            entry,
+            async () => {
+              const membership = await entry.session.replaceMembers({
+                add: [keyPackage],
+                removeDeviceIds: request.lostDeviceIds,
+              });
+              if (
+                membership.welcomes.length !== 1 ||
+                membership.welcomes[0]?.deviceId !==
+                  request.replacementCredential.deviceId
+              )
+                throw new SecureMessagingProtocolError(
+                  "Provider did not produce exactly one replacement Welcome.",
+                );
+              const entries: SecureMessagingOutboxEntry[] = [];
+              const welcome = membership.welcomes[0];
+              const welcomeId = idFactory();
+              const welcomeMessage: DeliveryMessage = {
+                bytes: encodeSecureMessagingWelcomeFrame({
+                  contract: SECURE_MESSAGING_FRAME_CONTRACT,
+                  conversationId: request.conversationId,
+                  createdAt: currentTime,
+                  expiresAt,
+                  id: welcomeId,
+                  kind: "welcome",
+                  recipientDeviceId: welcome.deviceId,
+                  securityMode: "managed-recovery",
+                  welcomeBytes: welcome.bytes,
+                }),
+                conversationId: request.conversationId,
+                id: welcomeId,
+                kind: "welcome",
+                recipientDeviceId: welcome.deviceId,
+              };
+              entries.push({
+                message: welcomeMessage,
+                queueId: await queuedId(welcomeMessage),
+              });
+              entries.push(
+                ...(await buildHandshakeEntries({
+                  conversationId: request.conversationId,
+                  createdAt: currentTime,
+                  expiresAt,
+                  membership: { ...membership, welcomes: [] },
+                  recipientDeviceIds: members
+                    .map(({ credential }) => credential.deviceId)
+                    .filter(
+                      (deviceId) =>
+                        deviceId !== options.deviceCredential.deviceId &&
+                        !lost.has(deviceId),
+                    ),
+                })),
+              );
+              if (
+                entries.some(
+                  ({ message }) =>
+                    message.bytes.length > options.policy.maximumFrameBytes,
+                )
+              )
+                throw new SecureMessagingProtocolError(
+                  "Encoded recovery frame exceeds the frame limit.",
+                );
+              await commitEntry({
+                entry,
+                expectedRevision: entry.revision,
+                outbox: entries,
+                beforeCommit: verify,
+              });
+              return Object.freeze({
+                entries: Object.freeze(entries),
+                epoch: membership.epoch,
+              });
+            },
+          );
+
+          committed = true;
+          await keyPackageDirectory.finish(claim.approvalId, "committed");
+          return result;
+        } catch (error) {
+          if (!committed)
+            await keyPackageDirectory
+              .finish(claim.approvalId, "interrupted")
+              .catch(() => {});
+          throw error;
+        }
       },
     );
     return Object.freeze({
@@ -1284,8 +1451,13 @@ export const createSecureMessagingClient = (
                   },
                   now,
                   options.policy.maximumMessageBytes,
-                  () =>
-                    lifecycle.check(deliveryMessage.conversationId, "handle"),
+                  async () => {
+                    await lifecycle.check(
+                      deliveryMessage.conversationId,
+                      "handle",
+                    );
+                    await checkRoster(entry);
+                  },
                 );
                 if (
                   response.length > MAXIMUM_HANDLER_REPLIES ||

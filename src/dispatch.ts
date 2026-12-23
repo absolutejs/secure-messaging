@@ -482,7 +482,25 @@ export function createDispatch(
             if (reason) old = await change(key, old, reason);
             else {
               old = await change(key, old, "sending");
-              if (ctx.expiresAt <= now() || !Number.isSafeInteger(now()))
+              try {
+                if ((await authorize({ ...ctx })) !== true) reason = "denied";
+                else {
+                  await lifecycle.check(m.conversationId, "dispatch");
+                  const bound = await store.getDispatch("enrollment." + key);
+                  if (!bound)
+                    throw new SecureMessagingProtocolError(
+                      "Missing enrollment binding",
+                    );
+                  await options.keyPackageDirectory.dispatch(
+                    m.conversationId,
+                    JSON.parse(bound),
+                  );
+                }
+              } catch {
+                reason = "denied";
+              }
+              if (reason) old = await change(key, old, reason);
+              else if (ctx.expiresAt <= now() || !Number.isSafeInteger(now()))
                 old = await change(key, old, "expired");
               else {
                 try {

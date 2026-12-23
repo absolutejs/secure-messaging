@@ -1,10 +1,12 @@
+import {
+  createMessagingDirectory,
+  createSyntheticEnrollmentStore,
+} from "../src";
 import { capture } from "./capture";
 import type {
   AuthenticationService,
   DeliveryMessage,
   DeliveryService,
-  E2EEKeyPackage,
-  KeyPackageDirectory,
   RecoveryGrant,
   RecoveryRequest,
 } from "@absolutejs/e2ee";
@@ -183,18 +185,29 @@ test("orchestrates a durable MLS invitation and bidirectional messaging", async 
     deviceId: "bob-laptop",
     identityId: "bob",
   });
-  const keyPackages = new Map<string, E2EEKeyPackage>();
-  const keyPackageDirectory: KeyPackageDirectory = {
-    claim: async (identityId) => {
-      const keyPackage = keyPackages.get(identityId);
-      keyPackages.delete(identityId);
-      return keyPackage;
-    },
-    publish: async (keyPackage) => {
-      keyPackages.set(keyPackage.credential.identityId, keyPackage);
-    },
-    remove: async () => undefined,
+  const directoryStore = createSyntheticEnrollmentStore();
+  const enroll = async (credential: typeof aliceCredential) => {
+    const directory = createMessagingDirectory({
+      tenantId: "test",
+      actor: {
+        identityId: credential.identityId,
+        deviceId: credential.deviceId,
+        revision: 1,
+      },
+      store: directoryStore,
+      synthetic: true,
+      authority: {
+        authorize: async () => true,
+        verifyEnrollment: async () => true,
+        verifyPackage: async () => true,
+        approve: async () => crypto.randomUUID(),
+      },
+    });
+    await directory.enroll(credential, 1, "fixture");
+    return directory;
   };
+  const aliceDirectory = await enroll(aliceCredential),
+    bobDirectory = await enroll(bobCredential);
   const queues = new Map<string, DeliveryMessage[]>();
   const delivery: DeliveryService = {
     acknowledge: async ({ deviceId }) => {
@@ -231,7 +244,8 @@ test("orchestrates a durable MLS invitation and bidirectional messaging", async 
       review: async () => ({ actorId: "tester", allowed: true as const }),
     },
     idFactory: () => `membership-${id++}`,
-    keyPackageDirectory,
+    enrollmentRevision: 1,
+    syntheticDirectory: true as const,
     membershipPolicy: {
       authorize: () => true,
       reviewInvitation: () => "accept" as const,
@@ -257,12 +271,14 @@ test("orchestrates a durable MLS invitation and bidirectional messaging", async 
   const alice = createSecureMessagingClient({
     ...common,
     deviceCredential: aliceCredential,
+    keyPackageDirectory: aliceDirectory,
     provider: aliceProvider,
     store: aliceStore.store,
   });
   const bob = createSecureMessagingClient({
     ...common,
     deviceCredential: bobCredential,
+    keyPackageDirectory: bobDirectory,
     membershipPolicy: {
       authorize: () => true,
       reviewInvitation: () => "pending",
@@ -274,6 +290,8 @@ test("orchestrates a durable MLS invitation and bidirectional messaging", async 
   await bob.publishKeyPackage(Date.now() + 30_000);
   await alice.createConversation("conversation-1");
   const invitation = await alice.invite({
+    deviceId: "bob-laptop",
+    enrollmentRevision: 1,
     conversationId: "conversation-1",
     identityId: "bob",
     ttlMs: 30_000,
@@ -322,6 +340,7 @@ test("orchestrates a durable MLS invitation and bidirectional messaging", async 
   const restoredBob = createSecureMessagingClient({
     ...common,
     deviceCredential: bobCredential,
+    keyPackageDirectory: bobDirectory,
     provider: bobProvider,
     store: bobStore.store,
   });
@@ -346,9 +365,11 @@ test("orchestrates a durable MLS invitation and bidirectional messaging", async 
       identityId: "bob",
     });
   const replacementStore = createStore();
+  const replacementDirectory = await enroll(replacementCredential);
   const replacement = createSecureMessagingClient({
     ...common,
     deviceCredential: replacementCredential,
+    keyPackageDirectory: replacementDirectory,
     provider: replacementProvider,
     store: replacementStore.store,
   });
@@ -363,7 +384,20 @@ test("orchestrates a durable MLS invitation and bidirectional messaging", async 
     securityMode: "managed-recovery" as const,
     subjectIdentityId: "bob",
   };
+  await bobDirectory.revoke(bobDirectory.actor, "reported lost");
+  await expect(bob.publishKeyPackage(Date.now() + 30000)).rejects.toThrow();
+  await expect(
+    alice.send({
+      conversationId: "conversation-1",
+      id: "paused",
+      plaintext: Uint8Array.of(1),
+      purpose: "chat.message",
+      recipientDeviceId: "bob-laptop",
+      ttlMs: 30000,
+    }),
+  ).rejects.toThrow();
   const recovery = await alice.recoverMember({
+    enrollmentRevision: 1,
     grant: {
       authorityId: "recovery.example",
       bytes: Uint8Array.of(42),
@@ -451,4 +485,25 @@ test("orchestrates a durable MLS invitation and bidirectional messaging", async 
       ),
     ).toEqual(replacementPayload);
   }
+
+  await replacement.send({
+    conversationId: "conversation-1",
+    id: "before-revocation",
+    recipientDeviceId: "alice-phone",
+    purpose: "chat.message",
+    plaintext: Uint8Array.of(2),
+    ttlMs: 30000,
+  });
+  await replacementDirectory.revoke(replacementDirectory.actor, "revoked");
+  let calls = 0;
+  await expect(
+    alice.receiveAndHandle({
+      kind: "read-only",
+      handle: () => {
+        calls++;
+        return [];
+      },
+    }),
+  ).rejects.toThrow();
+  expect(calls).toBe(0);
 });

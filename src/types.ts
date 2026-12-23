@@ -11,7 +11,6 @@ import type {
   DeliveryService,
   DecryptedMessage,
   DeviceCredential,
-  KeyPackageDirectory,
   LocalDeviceCredential,
   MessagingProcessResult,
   MessagingProvider,
@@ -152,7 +151,12 @@ export type SecureMessagingClientBaseOptions = {
   readonly deliveryGuard: MessagingDeliveryGuard;
   readonly deviceCredential: LocalDeviceCredential;
   readonly idFactory?: () => string;
-  readonly keyPackageDirectory: KeyPackageDirectory;
+  readonly keyPackageDirectory: Omit<
+    import("./directory").MessagingDirectory,
+    "enroll" | "revoke" | "inspect"
+  >;
+  readonly enrollmentRevision: number;
+  readonly syntheticDirectory?: true;
   readonly membershipPolicy: {
     readonly authorize: (
       input:
@@ -187,6 +191,8 @@ export type SecureMessagingClientOptions = SecureMessagingClientBaseOptions &
   );
 
 export type SecureMessagingInviteInput = {
+  readonly enrollmentRevision: number;
+  readonly deviceId: string;
   readonly conversationId: string;
   readonly identityId: string;
   readonly ttlMs: number;
@@ -253,6 +259,7 @@ export type SecureMessagingRemoveInput = {
 };
 
 export type SecureMessagingRecoverInput = {
+  readonly enrollmentRevision: number;
   readonly grant: RecoveryGrant;
   readonly request: RecoveryRequest;
   readonly ttlMs: number;

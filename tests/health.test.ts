@@ -157,6 +157,8 @@ describe("secure messaging health", () => {
     for (let attempt = 0; attempt < 3; attempt += 1)
       await expect(
         surface.client.invite({
+          deviceId: "bob",
+          enrollmentRevision: 1,
           conversationId: "conversation-1",
           identityId: "bob",
           ttlMs: 500,
@@ -164,6 +166,6 @@ describe("secure messaging health", () => {
       ).rejects.toThrow();
     const directory = await run("messaging_directory");
     expect(directory.status).toBe("fail");
-    expect(directory.observed?.failing).toEqual(["claim"]);
+    expect(directory.observed?.failing).toEqual(["lookup"]);
   });
 });

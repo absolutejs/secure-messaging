@@ -1,3 +1,4 @@
+import { publicCredential } from "./directory";
 import type {
   SecureMessagingClientOptions,
   SecureMessagingStore,
@@ -160,6 +161,10 @@ export function createLifecycle(
       })) !== true
     )
       fail("Device authorization denied");
+    await options.keyPackageDirectory.check(
+      publicCredential(options.deviceCredential),
+      c,
+    );
     if ((await store.getDispatch(x.key)) !== x.raw)
       fail("Conversation claim lost");
   };

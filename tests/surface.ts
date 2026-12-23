@@ -1,9 +1,11 @@
 import {
+  createMessagingDirectory,
+  createSyntheticEnrollmentStore,
+} from "../src";
+import {
   defineE2EEProviderManifest,
   type DeliveryMessage,
   type DeliveryService,
-  type E2EEKeyPackage,
-  type KeyPackageDirectory,
   type LocalDeviceCredential,
   type MessagingProvider,
   type MessagingSession,
@@ -52,7 +54,7 @@ export const createSurface = (
   const conversations = new Map<string, SecureMessagingStoredConversation>();
   const pending = new Map<string, SecureMessagingOutboxEntry>();
   const sessions = new Map<string, MessagingSession>();
-  const keyPackages = new Map<string, E2EEKeyPackage>();
+
   let lost = false;
   const seen = new Map<string, string>();
   const delivery: DeliveryService = {
@@ -76,17 +78,34 @@ export const createSurface = (
       if (lost) throw Error("lost");
     },
   };
-  const keyPackageDirectory: KeyPackageDirectory = {
-    claim: async (identityId) => {
+  const directory = createMessagingDirectory({
+    tenantId: "test",
+    actor: {
+      deviceId: credential.deviceId,
+      identityId: credential.identityId,
+      revision: 1,
+    },
+    store: createSyntheticEnrollmentStore(),
+    synthetic: true,
+    now: () => currentTime,
+    authority: {
+      authorize: async () => true,
+      verifyEnrollment: async () => true,
+      verifyPackage: async () => true,
+      approve: async () => crypto.randomUUID(),
+    },
+  });
+  const enrolled = directory.enroll(credential, 1, "fixture");
+  const keyPackageDirectory: typeof directory = {
+    ...directory,
+    check: async (...args) => {
+      await enrolled;
+      return directory.check(...args);
+    },
+    lookup: async (t) => {
       if (directoryFailure) throw new Error("connect ECONNREFUSED");
-      const entry = keyPackages.get(identityId);
-      keyPackages.delete(identityId);
-      return entry;
+      return directory.lookup(t);
     },
-    publish: async (keyPackage) => {
-      keyPackages.set(keyPackage.credential.identityId, keyPackage);
-    },
-    remove: async () => undefined,
   };
   const journal = new Map<string, string>();
   const store: SecureMessagingStore = {
@@ -247,6 +266,8 @@ export const createSurface = (
       },
       deviceCredential: credential,
       keyPackageDirectory,
+      enrollmentRevision: 1,
+      syntheticDirectory: true,
       membershipPolicy: {
         authorize: () => true,
         reviewInvitation: () => invitationDisposition,

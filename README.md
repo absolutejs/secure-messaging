@@ -211,3 +211,20 @@ Use reviewConversation with conversationId, decision, reason and evidence. Use a
 Each operation claims the conversation across clients. Claims never expire. If mutation status is ambiguous or a worker dies, inspectConversation returns the claim. Restrict inspection to trusted backend operators. Stop the former worker, drain outstanding store writes, compare state and receipts, and reconcile any external side effects through the protected ledger. Submit recover with that exact claim only after verification. Return allowed, actorId and workerStopped true from the review callback. Never unlock by editing the journal. Reopen clients after review.
 
 Application sends require a current explicit recipient when targeted. Outbox IDs bind a generation. Obsolete or expired never-sent application frames are discarded with an audit record. Ambiguous attempts and membership changes stay ordered for review. Delivery authorization must still check the current destination. A transport acknowledgement cannot retract a previously accepted message.
+
+## Migration to 0.10
+
+Stop old writers. Reconcile every legacy package, pending invitation and outbox against trusted delivery records offline. Never promote old packages or rewrite queue IDs. Keep earlier migration checksums and dispatch journals. New frames require a durable enrollment binding. Back up the directory, claims and conversation stores together. Verify each active device independently before enrolling it at revision 1. Remove unverified members, and quarantine unverified conversation state until reviewed. Do not restore revoked devices from snapshots.
+
+Use createMessagingDirectory on a trusted backend with tenantId, actor (identityId, deviceId, revision), store and authority. Use the PostgreSQL enrollment store or a durable transaction implementation providing serializable operations per tenant with rollback and no eviction. Never accept tenant or actor scope from an unverified client. Expose only authenticated, scoped client operations. Restrict enroll, revoke and inspect to privileged host routes. Use createSyntheticEnrollmentStore with synthetic true and client syntheticDirectory true only in isolated tests.
+
+The host must implement these callbacks.
+
+- authorize checks current host identity and permissions on each action. This callback can run repeatedly. On use with an approvalId, check the exact approval is still current, including grant expiry and revocation. Enforce delivery policy again at the transport boundary.
+- verifyEnrollment verifies issuer binding, possession and current device ownership against independent evidence. Use opaque audit references for evidence.
+- verifyPackage verifies the provider package and its exact public credential, protocol and expiry.
+- approve issues a fresh, globally unique per-tenant authorization ID for the exact conversation, operation, caller, target, recovery request and package digest. Persist the approval before returning it.
+
+Pass the resulting directory as keyPackageDirectory and the actor revision as enrollmentRevision. Supply deviceId and enrollmentRevision on invite, and enrollmentRevision for the replacement on recoverMember. Publish at most 16 pending packages per device, each at most 1 MiB. IDs and package bytes cannot be reused in a tenant. A claim consumes its package and approval permanently. Inspect by approval ID. A consumed or interrupted record can mean the worker died after the conversation committed. Reconcile the roster, journal and outbox before authorizing any new attempt. Never replay the package. A committed claim records local membership commit only.
+
+Revoke the exact enrollment before recovery. To reuse a device ID, require new verified credentials, the same identity and the next revision. Revoke host access immediately, retire local sessions and require a fresh invitation. Applications pause while any member is revoked or expired. Remove affected members or complete reviewed recovery. Queued sends recheck their bound enrollments. Review blocked frames in order. A transport already in flight cannot be recalled.
