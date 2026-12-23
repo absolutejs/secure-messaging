@@ -74,6 +74,13 @@ export type DirectoryAuthority = {
   }) => Promise<string>;
 };
 type Options = {
+  recovery: {
+    independent: true;
+    verifyContinuity: (input: {
+      tenantId: string;
+      actor: EnrollmentTarget;
+    }) => Promise<boolean>;
+  };
   tenantId: string;
   actor: EnrollmentTarget;
   store: EnrollmentStore;
@@ -147,6 +154,11 @@ export function createMessagingDirectory(options: Options) {
     actor = target(options.actor);
   validate(actor);
   ensure(
+    options.recovery?.independent === true &&
+      typeof options.recovery.verifyContinuity === "function",
+  );
+  const { verifyContinuity } = options.recovery;
+  ensure(
     id(tenantId) &&
       (store.durability === "durable" ||
         (store.durability === "synthetic" && options.synthetic === true)),
@@ -197,8 +209,12 @@ export function createMessagingDirectory(options: Options) {
   async function update(tx: EnrollmentTransaction, d: Device) {
     await tx.put(key("device", d.deviceId), JSON.stringify(d));
   }
-  const run = <T>(fn: (tx: EnrollmentTransaction) => Promise<T>) =>
-    store.transaction(tenantId, fn);
+  const run = async <T>(fn: (tx: EnrollmentTransaction) => Promise<T>) => {
+    ensure(
+      (await verifyContinuity({ tenantId, actor: target(actor) })) === true,
+    );
+    return store.transaction(tenantId, fn);
+  };
   const lookup = async (t: EnrollmentTarget) => {
     const item = target(t);
     await permit("read", item);
@@ -236,6 +252,66 @@ export function createMessagingDirectory(options: Options) {
   }
   return {
     tenantId,
+    continuity: Object.freeze({
+      read: (name: string) =>
+        run((tx) => tx.get(key("continuity", actor.deviceId, name))),
+      async change(
+        name: string,
+        expected: string | null,
+        next: string,
+        audit?: string,
+      ) {
+        return run(async (tx) => {
+          const slot = key("continuity", actor.deviceId, name);
+          if ((await tx.get(slot)) !== expected) return false;
+          await tx.put(slot, next);
+          if (audit)
+            await tx.put(
+              key(
+                "continuity-audit",
+                actor.deviceId,
+                name,
+                crypto.randomUUID(),
+              ),
+              audit,
+            );
+          return true;
+        });
+      },
+      async consumeInvitation(
+        conversationId: string,
+        messageId: string,
+        frameDigest: string,
+        welcomeDigest: string,
+      ) {
+        ensure(
+          id(conversationId) &&
+            id(messageId) &&
+            id(frameDigest) &&
+            id(welcomeDigest),
+        );
+        await run(async (tx) => {
+          await active(tx, actor);
+          const slots = [
+            key("welcome-id", actor.deviceId, messageId),
+            key("welcome-content", actor.deviceId, welcomeDigest),
+          ];
+          for (const slot of slots) ensure((await tx.get(slot)) === null);
+          for (const slot of slots)
+            await tx.put(
+              slot,
+              JSON.stringify({
+                actor,
+                conversationId,
+                messageId,
+                frameDigest,
+                welcomeDigest,
+                at: time(),
+              }),
+            );
+        });
+      },
+    }),
     actor: Object.freeze(actor),
     durability: store.durability,
     async enroll(
@@ -414,6 +490,11 @@ export function createMessagingDirectory(options: Options) {
         ensure(p.expiresAt > time());
         const d = next.d;
         d.pending = d.pending.filter((x) => x !== raw);
+        if (request.action === "recover") {
+          const use = key("recovery-request", request.requestId!);
+          ensure((await tx.get(use)) === null);
+          await tx.put(use, approvalId);
+        }
         const claim: Claim = { ...request, approvalId, packageId: p.id };
         const receipt = {
           actor,
@@ -522,4 +603,49 @@ export function createSyntheticEnrollmentStore(): EnrollmentStore {
       return work;
     },
   };
+}
+
+// Administrative migration only. Never overwrite an existing consumption record.
+export async function importMessagingRecoveryHistory(
+  store: EnrollmentStore,
+  input: {
+    tenantId: string;
+    actorId: string;
+    evidence: string;
+    recoveryRequestIds: string[];
+    invitations: {
+      deviceId: string;
+      messageId: string;
+      welcomeBytes: Uint8Array;
+    }[];
+  },
+) {
+  const { tenantId, actorId, evidence, recoveryRequestIds, invitations } =
+    structuredClone(input);
+  ensure(id(tenantId) && id(actorId) && id(evidence));
+  const slots = new Set<string>();
+  for (const request of recoveryRequestIds) {
+    ensure(id(request));
+    slots.add(key("recovery-request", request));
+  }
+  for (const { deviceId, messageId, welcomeBytes } of invitations) {
+    ensure(
+      id(deviceId) &&
+        id(messageId) &&
+        welcomeBytes instanceof Uint8Array &&
+        welcomeBytes.length > 0,
+    );
+    slots.add(key("welcome-id", deviceId, messageId));
+    slots.add(key("welcome-content", deviceId, await hash(welcomeBytes)));
+  }
+  const record = JSON.stringify({ actorId, evidence, importedAt: Date.now() });
+  return store.transaction(tenantId, async (tx) => {
+    let added = 0;
+    for (const slot of slots)
+      if ((await tx.get(slot)) === null) {
+        await tx.put(slot, record);
+        added++;
+      }
+    return added;
+  });
 }

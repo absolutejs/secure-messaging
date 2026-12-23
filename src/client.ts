@@ -309,6 +309,8 @@ export const createSecureMessagingClient = (
         }
       }
       await lifecycle.check(conversationId, "commit");
+      await lifecycle.prepare(row, entry.session.epoch);
+      await lifecycle.check(conversationId, "commit");
       await input.beforeCommit?.();
       const claim = lifecycle.current(conversationId);
       claim.uncertain = true;
@@ -355,8 +357,8 @@ export const createSecureMessagingClient = (
     }
     try {
       if (
-        !(await input.session.members()).some(
-          (m) => m.credential.deviceId === options.deviceCredential.deviceId,
+        !(await input.session.members()).some((m) =>
+          sameCredential(m.credential, options.deviceCredential),
         )
       )
         throw new SecureMessagingProtocolError(
@@ -1016,7 +1018,9 @@ export const createSecureMessagingClient = (
           options.policy.securityMode !== "managed-recovery" ||
           options.recovery === undefined ||
           options.recovery.authorityId !== grant.authorityId ||
-          !(await options.recovery.verify({ grant, request }))
+          (await options.recovery.verify(
+            structuredClone({ grant, request }),
+          )) !== true
         )
           throw new SecureMessagingProtocolError(
             "Recovery grant verification failed or the authority is not configured.",
@@ -1041,20 +1045,27 @@ export const createSecureMessagingClient = (
           throw new SecureMessagingProtocolError(
             "Recovery request does not exactly identify replaceable member devices.",
           );
-        if (
-          !(await options.membershipPolicy.authorize({
-            action: "recover",
-            authorityId: grant.authorityId,
-            conversationId: request.conversationId,
-            lostDeviceIds: request.lostDeviceIds,
-            members: members.map(({ credential }) => credential),
-            requestId: request.id,
-            target: request.replacementCredential,
-          }))
-        )
-          throw new SecureMessagingProtocolError(
-            "Membership policy rejected the recovery grant.",
-          );
+        const approveMembership = async () => {
+          if (
+            (await options.membershipPolicy.authorize(
+              structuredClone({
+                action: "recover" as const,
+                authorityId: grant.authorityId,
+                conversationId: request.conversationId,
+                lostDeviceIds: request.lostDeviceIds,
+                members: members.map(({ credential }) =>
+                  publicCredential(credential),
+                ),
+                requestId: request.id,
+                target: publicCredential(request.replacementCredential),
+              }),
+            )) !== true
+          )
+            throw new SecureMessagingProtocolError(
+              "Membership policy rejected the recovery grant.",
+            );
+        };
+        await approveMembership();
         const target = {
           identityId: request.subjectIdentityId,
           deviceId: request.replacementCredential.deviceId,
@@ -1071,6 +1082,16 @@ export const createSecureMessagingClient = (
         });
         const verify = async () => {
           await lifecycle.check(request.conversationId);
+          await approveMembership();
+          if (
+            options.recovery?.authorityId !== grant.authorityId ||
+            (await options.recovery.verify(
+              structuredClone({ grant, request }),
+            )) !== true
+          )
+            throw new SecureMessagingProtocolError(
+              "Recovery grant no longer verified.",
+            );
           await keyPackageDirectory.recheck(claim);
           const at = now();
           if (
@@ -1092,6 +1113,7 @@ export const createSecureMessagingClient = (
             request.conversationId,
             entry,
             async () => {
+              await verify();
               const membership = await entry.session.replaceMembers({
                 add: [keyPackage],
                 removeDeviceIds: request.lostDeviceIds,
@@ -1268,7 +1290,12 @@ export const createSecureMessagingClient = (
                 throw new SecureMessagingProtocolError(
                   `Conversation ${frame.conversationId} is already registered.`,
                 );
-              await lifecycle.join(frame.conversationId, frameDigest);
+              await lifecycle.join(
+                frame.conversationId,
+                frameDigest,
+                frame.id,
+                frame.welcomeBytes,
+              );
               const session = await options.provider.joinConversation({
                 credential: options.deviceCredential,
                 expectedSecurityMode: options.policy.securityMode,

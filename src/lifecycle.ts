@@ -5,7 +5,13 @@ import type {
   SecureMessagingStoredConversation as Row,
 } from "./types";
 import { SecureMessagingProtocolError } from "./errors";
-type Scope = { tenantId: string; deviceId: string; conversationId: string };
+type Scope = {
+  identityId: string;
+  enrollmentRevision: number;
+  tenantId: string;
+  deviceId: string;
+  conversationId: string;
+};
 type Snapshot = {
   generation: string;
   revision: number;
@@ -13,7 +19,7 @@ type Snapshot = {
   epoch: number;
   revoked: boolean;
 };
-type State = Snapshot & { claim?: string };
+type State = Snapshot & { claim?: string; candidate?: Snapshot };
 export type ConversationReview = {
   conversationId: string;
   decision: "adopt" | "recover" | "revoke";
@@ -36,12 +42,20 @@ export type ConversationAuthority = {
   review: (
     context: Scope &
       ConversationReview & {
-        prior: Snapshot | null;
+        prior: State | null;
+        legacy: boolean;
         storedRevision: number;
         storedDigest: string;
       },
   ) => Promise<
-    { actorId: string; allowed: true; workerStopped?: true } | undefined
+    | {
+        actorId: string;
+        allowed: true;
+        workerStopped?: true;
+        verifiedNextCommit?: true;
+        verifiedAdoption?: true;
+      }
+    | undefined
   >;
 };
 const fail = (why: string): never => {
@@ -84,6 +98,14 @@ export function createLifecycle(
   invalidate: (c: string) => Promise<void>,
 ) {
   const { lifecycle: authority } = options;
+  const continuity = options.keyPackageDirectory.continuity;
+  if (
+    !continuity ||
+    typeof continuity.read !== "function" ||
+    typeof continuity.change !== "function" ||
+    typeof continuity.consumeInvitation !== "function"
+  )
+    fail("Independent continuity authority required");
   if (
     typeof authority?.verifyRejoin !== "function" ||
     typeof authority?.authorize !== "function" ||
@@ -93,8 +115,21 @@ export function createLifecycle(
   const local = new Map<string, Current>();
   const tenantId = options.deliveryGuard.tenantId,
     deviceId = options.deviceCredential.deviceId;
+  const matchesDevice = (c: Parameters<typeof publicCredential>[0]) => {
+    const expected = options.deviceCredential;
+    return (
+      c.identityId === expected.identityId &&
+      c.deviceId === expected.deviceId &&
+      c.issuedAt === expected.issuedAt &&
+      c.expiresAt === expected.expiresAt &&
+      c.bytes.length === expected.bytes.length &&
+      c.bytes.every((b, i) => b === expected.bytes[i])
+    );
+  };
   const scope = (conversationId: string) => ({
     conversationId,
+    identityId: options.deviceCredential.identityId,
+    enrollmentRevision: options.enrollmentRevision,
     tenantId,
     deviceId,
   });
@@ -103,12 +138,22 @@ export function createLifecycle(
     (await digest(
       new TextEncoder().encode(JSON.stringify(["conversation", c])),
     ));
-  const owner = JSON.stringify([tenantId, deviceId]);
-  const parse = (raw: string | null): State | null => {
+  const legacyOwner = JSON.stringify([tenantId, deviceId]);
+  const owner = JSON.stringify([
+    tenantId,
+    deviceId,
+    options.deviceCredential.identityId,
+    options.enrollmentRevision,
+  ]);
+  const parse = (
+    raw: string | null,
+    legacy = false,
+    retiring = false,
+  ): State | null => {
     if (raw === null) return null;
     const s = JSON.parse(raw);
     if (
-      s?.owner !== owner ||
+      (s?.owner !== (legacy ? legacyOwner : owner) && !retiring) ||
       !id(s?.generation) ||
       typeof s.revoked !== "boolean" ||
       !Number.isSafeInteger(s.epoch) ||
@@ -130,12 +175,12 @@ export function createLifecycle(
   ) => {
     const next = JSON.stringify({ ...state, owner });
     if (
-      !(await store.changeDispatch(
+      (await continuity.change(
         key,
         old,
         next,
         audit ? JSON.stringify(audit) : undefined,
-      ))
+      )) !== true
     )
       fail("Conversation claim changed; reload is required");
     return next;
@@ -165,7 +210,7 @@ export function createLifecycle(
       publicCredential(options.deviceCredential),
       c,
     );
-    if ((await store.getDispatch(x.key)) !== x.raw)
+    if ((await continuity.read(x.key)) !== x.raw)
       fail("Conversation claim lost");
   };
   const run = async <T>(
@@ -174,8 +219,10 @@ export function createLifecycle(
     mode: "normal" | "dispatch" | "join" = "normal",
   ) => {
     const key = await keyFor(c),
-      old = await store.getDispatch(key),
+      old = await continuity.read(key),
       prior = parse(old);
+    if (old === null && (await store.getDispatch(key)) !== null)
+      fail("Offline migration of the legacy journal required");
     if (prior?.claim) fail("Conversation busy or awaiting reviewed recovery");
     const state = prior ?? {
       generation: crypto.randomUUID(),
@@ -215,7 +262,7 @@ export function createLifecycle(
       return await fn();
     } finally {
       local.delete(c);
-      if (!x.uncertain) await change(key, raw, x.state);
+      if (!x.uncertain) await change(key, x.raw, x.state);
       else await invalidate(c);
     }
   };
@@ -230,28 +277,47 @@ export function createLifecycle(
     )
       fail("Invalid review");
     const key = await keyFor(c),
-      old = await store.getDispatch(key),
-      prior = parse(old);
+      old = await continuity.read(key),
+      legacyRaw = old === null ? await store.getDispatch(key) : null,
+      legacy = legacyRaw !== null,
+      prior = parse(old ?? legacyRaw, legacy, r.decision === "revoke");
     const row = await store.loadConversation(c),
       storedDigest = await fingerprint(row);
+    const held = !!prior?.claim;
     if (
-      r.decision === "recover"
-        ? !prior?.claim || prior.claim !== r.claim
-        : !!prior?.claim
+      held
+        ? r.claim !== prior?.claim || r.decision === "adopt"
+        : r.decision === "recover" || r.claim !== undefined
     )
       fail("Review the exact abandoned claim first");
-    if (r.decision === "adopt" && (!row || prior?.revoked || prior?.revision))
-      fail("Only untracked records can be adopted");
+    if (legacy && r.decision === "recover")
+      fail("Retire an abandoned legacy claim");
     if (
-      r.decision === "recover" &&
-      prior &&
-      row &&
-      row.revision < prior.revision
+      r.decision === "adopt" &&
+      (!row || prior?.revoked || (!legacy && !!prior?.revision))
     )
-      fail("Review cannot adopt a prior revision");
+      fail("Only untracked records can be adopted");
+    const next = r.decision === "recover" && !!prior?.candidate;
+    const expected = next ? prior?.candidate : prior;
+    if (
+      row &&
+      r.decision !== "revoke" &&
+      (r.decision === "recover" || legacy)
+    ) {
+      if (
+        !expected ||
+        row.revision !== expected.revision ||
+        storedDigest !== expected.stateDigest ||
+        (next && row.revision !== prior!.revision + 1)
+      )
+        fail(
+          "Conflicting conversation state requires revocation and a fresh invitation",
+        );
+    }
     const decision = await authority.review({
       ...r,
       ...scope(c),
+      legacy,
       prior: structuredClone(prior),
       storedRevision: row?.revision ?? 0,
       storedDigest,
@@ -259,15 +325,17 @@ export function createLifecycle(
     if (
       decision?.allowed !== true ||
       !id(decision.actorId) ||
-      (r.decision === "recover" && decision.workerStopped !== true)
+      (held && decision.workerStopped !== true) ||
+      (next && row && decision.verifiedNextCommit !== true) ||
+      (r.decision === "adopt" && decision.verifiedAdoption !== true)
     )
       return fail("Review denied");
     const state: Snapshot = {
-      generation: prior?.generation ?? crypto.randomUUID(),
+      generation: expected?.generation ?? crypto.randomUUID(),
       revision: row?.revision ?? 0,
       stateDigest: storedDigest,
-      epoch: prior?.epoch ?? 0,
-      revoked: r.decision === "revoke" || !!prior?.revoked || !row,
+      epoch: expected?.epoch ?? 0,
+      revoked: r.decision === "revoke" || !!expected?.revoked || !row,
     };
     const audit = {
       action: r.decision,
@@ -294,6 +362,10 @@ export function createLifecycle(
       state.stateDigest = "";
       state.epoch = 0;
     } else if (row) {
+      await options.keyPackageDirectory.check(
+        publicCredential(options.deviceCredential),
+        c,
+      );
       const session = await options.provider.restoreConversation({
         sealedState: row.sealedState,
       });
@@ -302,11 +374,14 @@ export function createLifecycle(
           session.conversationId !== c ||
           session.securityMode !== options.policy.securityMode ||
           row.securityMode !== session.securityMode ||
-          !(await session.members()).some(
-            (m) => m.credential.deviceId === deviceId,
-          )
+          !(await session.members()).some((m) => matchesDevice(m.credential))
         )
           fail("Reviewed session ownership mismatch");
+        if (
+          (legacy || r.decision === "recover") &&
+          session.epoch !== state.epoch
+        )
+          fail("Reviewed epoch mismatch");
         state.epoch = session.epoch;
       } finally {
         await session.close();
@@ -341,9 +416,14 @@ export function createLifecycle(
     check,
     current,
     review,
-    inspect: async (c: string) =>
-      parse(await store.getDispatch(await keyFor(c))),
-    async join(c: string, d: string) {
+    inspect: async (c: string) => {
+      const k = await keyFor(c);
+      const anchored = await continuity.read(k);
+      return anchored === null
+        ? parse(await store.getDispatch(k), true)
+        : parse(anchored, false, true);
+    },
+    async join(c: string, d: string, messageId: string, welcome: Uint8Array) {
       const x = current(c);
       if (
         x.state.revoked &&
@@ -356,11 +436,39 @@ export function createLifecycle(
         fail("Fresh invitation required");
       x.joining = d;
       await check(c, "join");
+      await continuity.consumeInvitation(
+        c,
+        messageId,
+        d,
+        await digest(welcome),
+      );
+      await check(c, "join");
       if (x.state.revoked)
         x.state = { ...x.state, generation: crypto.randomUUID() };
     },
+    async prepare(row: Row, epoch: number) {
+      const x = current(row.conversationId);
+      const held = parse(x.raw);
+      if (!held?.claim || row.revision !== held.revision + 1)
+        return fail("Invalid commit sequence");
+      const candidate: Snapshot = {
+        generation: x.state.generation,
+        epoch,
+        revision: row.revision,
+        stateDigest: await fingerprint(row),
+        revoked: false,
+      };
+      x.raw = await change(x.key, x.raw, { ...held, candidate });
+    },
     async committed(row: Row, epoch: number) {
       const x = current(row.conversationId);
+      const prepared = parse(x.raw)?.candidate;
+      if (
+        !prepared ||
+        prepared.epoch !== epoch ||
+        prepared.stateDigest !== (await fingerprint(row))
+      )
+        fail("Commit evidence mismatch");
       x.state = {
         generation: x.state.generation,
         revision: row.revision,

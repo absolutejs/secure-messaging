@@ -11,6 +11,7 @@ export const manifest = defineManifest<{
   discovery: {
     audiences: ["app-developers", "security-teams", "agent-hosts"],
     intents: [
+      "reconcile conversation state against independent enrollment and recovery history",
       "enroll verified devices and consume each device package once under fresh approval",
       "review abandoned conversation claims and revoke device sessions",
       "orchestrate an end-to-end encrypted conversation",

@@ -32,6 +32,9 @@ export const credential: LocalDeviceCredential = {
 export const createSurface = (
   invitationDisposition: SecureMessagingInvitationDisposition = "accept",
 ) => {
+  let continuity = true,
+    next = false,
+    lostCommit = false;
   let device = true,
     permitJoin = false,
     stopped = false;
@@ -79,6 +82,7 @@ export const createSurface = (
     },
   };
   const directory = createMessagingDirectory({
+    recovery: { independent: true, verifyContinuity: async () => continuity },
     tenantId: "test",
     actor: {
       deviceId: credential.deviceId,
@@ -146,6 +150,7 @@ export const createSurface = (
           inbound.digest,
         );
       for (const entry of outbox) pending.set(entry.queueId, entry);
+      if (lostCommit) throw Error("lost commit acknowledgement");
       return "committed";
     },
     inspectInbound: async ({ conversationId, digest, messageId }) => {
@@ -256,6 +261,8 @@ export const createSurface = (
         review: async () => ({
           allowed: true as const,
           actorId: "operator",
+          verifiedAdoption: true,
+          ...(next ? { verifiedNextCommit: true as const } : {}),
           ...(stopped ? { workerStopped: true as const } : {}),
         }),
       },
@@ -289,6 +296,11 @@ export const createSurface = (
     });
   return {
     audit,
+    loseCommit: (v: boolean) => (lostCommit = v),
+    setNext: (v: boolean) => (next = v),
+    setContinuity: (v: boolean) => (continuity = v),
+    conversations,
+    journal,
     setJoin: (v: boolean) => (permitJoin = v),
     setStopped: (v: boolean) => (stopped = v),
     setDevice: (v: boolean) => (device = v),

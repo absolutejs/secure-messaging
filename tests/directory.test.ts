@@ -1,6 +1,7 @@
 import { test, expect } from "bun:test";
 import {
   createMessagingDirectory,
+  importMessagingRecoveryHistory,
   createSyntheticEnrollmentStore,
   type DirectoryAuthority,
 } from "../src";
@@ -20,7 +21,7 @@ const item = (id: string, n: number) => ({
   expiresAt: 2000,
   credential: b,
 });
-async function fixture() {
+async function fixture(verifyContinuity = async () => true) {
   let allow = true,
     now = 1000,
     approval = "first";
@@ -33,6 +34,7 @@ async function fixture() {
   };
   const setup = (deviceId: string, revision = 1, tenantId = "tenant") =>
     createMessagingDirectory({
+      recovery: { independent: true, verifyContinuity },
       tenantId,
       store,
       authority,
@@ -52,6 +54,7 @@ async function fixture() {
   };
   return {
     first,
+    store,
     second,
     request,
     setup,
@@ -135,6 +138,10 @@ test("recovery requires the exact revoked credential and a fresh package", async
     f.first.claim({ ...req, lost: [credential("lost", 5)] }),
   ).rejects.toThrow();
   const { claim } = await f.first.claim(req);
+  await f.second.publish(item("fresh", 9));
+  f.setApproval("fresh-approval");
+  await expect(f.first.claim(req)).rejects.toThrow();
+
   await f.first.recheck(claim);
   f.expire();
   await expect(f.first.recheck(claim)).rejects.toThrow();
@@ -145,4 +152,48 @@ test("a revoked package is unusable even if the worker already holds a claim", a
   const { claim } = await f.first.claim(f.request);
   await f.second.revoke(f.second.actor, "lost");
   await expect(f.first.recheck(claim)).rejects.toThrow();
+});
+
+test("invitation identity and content stay consumed independently", async () => {
+  const f = await fixture();
+  const invite = f.first.continuity.consumeInvitation;
+  await invite("room", "welcome", "frame", "content");
+  await expect(
+    invite("room", "welcome", "changed", "new-content"),
+  ).rejects.toThrow();
+  await expect(
+    invite("room", "new-id", "changed", "content"),
+  ).rejects.toThrow();
+});
+test("authority outage blocks reads and consumption, offline import fences old invitations", async () => {
+  let live = true;
+  const { first, store } = await fixture(async () => live);
+  const history = {
+    tenantId: "tenant",
+    actorId: "reviewer",
+    evidence: "audit-1",
+    recoveryRequestIds: ["old"],
+    invitations: [
+      { deviceId: "one", messageId: "old", welcomeBytes: Uint8Array.of(1) },
+    ],
+  };
+  live = false;
+  await expect(first.continuity.read("head")).rejects.toThrow();
+  await expect(
+    first.continuity.consumeInvitation("room", "old", "frame", "welcome"),
+  ).rejects.toThrow();
+  expect(await importMessagingRecoveryHistory(store, history)).toBe(3);
+  expect(await importMessagingRecoveryHistory(store, history)).toBe(0);
+  live = true;
+  await expect(
+    first.continuity.consumeInvitation("room", "old", "frame", "other"),
+  ).rejects.toThrow();
+  await expect(
+    first.continuity.consumeInvitation(
+      "room",
+      "new",
+      "frame",
+      new Bun.CryptoHasher("sha256").update(Uint8Array.of(1)).digest("hex"),
+    ),
+  ).rejects.toThrow();
 });

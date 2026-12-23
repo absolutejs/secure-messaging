@@ -158,3 +158,97 @@ test("a held conversation cannot be concurrently mutated even after time passes"
   f.setDevice(false);
   await expect(f.client.sealConversation("c")).rejects.toThrow();
 });
+
+test("restoring the whole conversation backup cannot restore a revoked conversation", async () => {
+  const f = createSurface();
+  await f.client.createConversation("c");
+  const copy = structuredClone(f.conversations),
+    journal = structuredClone(f.journal);
+  await f.client.reviewConversation({ ...evidence, decision: "revoke" });
+  f.conversations.set("c", copy.get("c")!);
+  f.journal.clear();
+  for (const [k, v] of journal) f.journal.set(k, v);
+  const restarted = f.restart();
+  await expect(restarted.loadConversation("c")).rejects.toThrow();
+  await expect(f.client.send(msg)).rejects.toThrow();
+  expect(f.getQueue()).toHaveLength(0);
+  expect((await restarted.inspectConversation("c"))?.revoked).toBe(true);
+});
+test("a stopped worker cannot legitimize replacement data at the same revision or an unprepared advance", async () => {
+  for (const revision of [1, 2, 3]) {
+    const f = createSurface();
+    await f.client.createConversation("c");
+    f.conversations.set("c", {
+      ...f.conversations.get("c")!,
+      revision,
+      status: "pending-invitation",
+    });
+    const other = f.restart();
+    await expect(other.loadConversation("c")).rejects.toThrow("drift");
+    f.setStopped(true);
+    const claim = (await other.inspectConversation("c"))!.claim!;
+    await expect(
+      other.reviewConversation({ ...evidence, decision: "recover", claim }),
+    ).rejects.toThrow("Conflicting");
+    await other.reviewConversation({ ...evidence, decision: "revoke", claim });
+    expect((await other.inspectConversation("c"))?.revoked).toBe(true);
+  }
+});
+test("the exact pending next commit requires independent evidence after a lost acknowledgement", async () => {
+  const f = createSurface();
+  await f.client.createConversation("c");
+  f.loseCommit(true);
+  await expect(f.client.send(msg)).rejects.toThrow();
+  const restarted = f.restart();
+  const claim = (await restarted.inspectConversation("c"))!.claim!;
+  expect(claim).toBeTruthy();
+  const request = { ...evidence, claim, decision: "recover" as const };
+  f.setStopped(true);
+  await expect(restarted.reviewConversation(request)).rejects.toThrow("denied");
+  f.setNext(true);
+  await restarted.reviewConversation(request);
+  expect((await restarted.inspectConversation("c"))?.revision).toBe(2);
+  await restarted.loadConversation("c");
+  expect(f.getQueue()).toHaveLength(0);
+});
+test("authority outage pauses cached and restarted clients", async () => {
+  const f = createSurface();
+  await f.client.createConversation("c");
+  f.setContinuity(false);
+  await expect(f.client.send(msg)).rejects.toThrow();
+  await expect(f.restart().loadConversation("c")).rejects.toThrow();
+  expect(f.getQueue()).toHaveLength(0);
+});
+test("legacy journals require exact offline adoption and preserve revocations", async () => {
+  const original = createSurface();
+  await original.client.createConversation("c");
+  const state = await original.client.inspectConversation("c");
+  const key =
+    "life." +
+    new Bun.CryptoHasher("sha256")
+      .update(JSON.stringify(["conversation", "c"]))
+      .digest("hex");
+  for (const revoked of [false, true]) {
+    const f = createSurface();
+    f.conversations.set("c", structuredClone(original.conversations.get("c")!));
+    f.journal.set(
+      key,
+      JSON.stringify({
+        ...state,
+        owner: JSON.stringify(["test", credential.deviceId]),
+        revoked,
+      }),
+    );
+    await expect(f.client.loadConversation("c")).rejects.toThrow("migration");
+    const adoption = { ...evidence, decision: "adopt" as const };
+    if (revoked) {
+      await expect(f.client.reviewConversation(adoption)).rejects.toThrow();
+      await f.client.reviewConversation({ ...evidence, decision: "revoke" });
+      f.journal.clear();
+      await expect(f.restart().createConversation("c")).rejects.toThrow();
+    } else {
+      await f.client.reviewConversation(adoption);
+      await f.restart().loadConversation("c");
+    }
+  }
+});
