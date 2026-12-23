@@ -228,3 +228,7 @@ The host must implement these callbacks.
 Pass the resulting directory as keyPackageDirectory and the actor revision as enrollmentRevision. Supply deviceId and enrollmentRevision on invite, and enrollmentRevision for the replacement on recoverMember. Publish at most 16 pending packages per device, each at most 1 MiB. IDs and package bytes cannot be reused in a tenant. A claim consumes its package and approval permanently. Inspect by approval ID. A consumed or interrupted record can mean the worker died after the conversation committed. Reconcile the roster, journal and outbox before authorizing any new attempt. Never replay the package. A committed claim records local membership commit only.
 
 Revoke the exact enrollment before recovery. To reuse a device ID, require new verified credentials, the same identity and the next revision. Revoke host access immediately, retire local sessions and require a fresh invitation. Applications pause while any member is revoked or expired. Remove affected members or complete reviewed recovery. Queued sends recheck their bound enrollments. Review blocked frames in order. A transport already in flight cannot be recalled.
+
+## Secure Transfer 0.4
+
+Use a shared transactional attachment ledger with live enrollment and conversation authorization. Keep the object and receipt namespace isolated per tenant. Restart unfinished 0.3 uploads under new IDs. Preserve protected completed receipts until expiry. Authenticate the current sender and epoch before activation. Only an authorized worker should run pending object cleanup.
