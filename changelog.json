@@ -5,12 +5,22 @@
 		{
 			"changes": [
 				{
+					"kind": "added",
+					"summary": "Ship offline secure-messaging diagnostics through the ./diagnostics export for Doctor 0.147.0 and later."
+				}
+			],
+			"date": "2026-12-29",
+			"version": "0.11.1"
+		},
+		{
+			"changes": [
+				{
 					"kind": "breaking",
-					"summary": "Require independent conversation and enrollment recovery history.",
 					"migration": {
 						"instruction": "Stop writers, reconcile historical use, verify continuity and review each legacy conversation offline.",
 						"manual": true
 					},
+					"summary": "Require independent conversation and enrollment recovery history.",
 					"symbols": [
 						"createSecureMessagingClient",
 						"createMessagingDirectory",
@@ -47,11 +57,11 @@
 			"changes": [
 				{
 					"kind": "breaking",
-					"summary": "Require verified device enrollment, single-use package claims and live roster checks.",
 					"migration": {
 						"instruction": "Enroll devices offline and reconcile old outboxes. Bind each client, invitation and recovery to an exact enrollment revision.",
 						"manual": true
 					},
+					"summary": "Require verified device enrollment, single-use package claims and live roster checks.",
 					"symbols": [
 						"SecureMessagingClient",
 						"SecureMessagingClientBaseOptions",
@@ -70,11 +80,11 @@
 			"changes": [
 				{
 					"kind": "breaking",
-					"summary": "Fence stale conversations and require live device authority, reviewed recovery and fresh rejoin.",
 					"migration": {
 						"instruction": "Adopt existing state offline. Supply lifecycle callbacks and retire registerConversation. Reconcile legacy outboxes before cutover.",
 						"manual": true
 					},
+					"summary": "Fence stale conversations and require live device authority, reviewed recovery and fresh rejoin.",
 					"symbols": [
 						"SecureMessagingClient",
 						"SecureMessagingClientBaseOptions",
@@ -94,11 +104,11 @@
 			"changes": [
 				{
 					"kind": "breaking",
-					"summary": "Fence application writes and require ordered, reviewable encrypted delivery.",
 					"migration": {
 						"instruction": "Replace receive with classified receiveAndHandle calls. Configure protected write grants, durable transport deduplication, deliveryGuard and an ordered dispatch journal. Reconcile historical queues offline.",
 						"manual": true
 					},
+					"summary": "Fence application writes and require ordered, reviewable encrypted delivery.",
 					"symbols": [
 						"SecureMessagingStore",
 						"SecureMessagingClientBaseOptions",

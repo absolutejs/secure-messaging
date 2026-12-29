@@ -1,6 +1,6 @@
 {
   "name": "@absolutejs/secure-messaging",
-  "version": "0.11.0",
+  "version": "0.11.1",
   "description": "Provider-neutral secure conversation orchestration for AbsoluteJS E2EE providers and untrusted delivery services.",
   "type": "module",
   "license": "Apache-2.0",
@@ -32,7 +32,8 @@
       "import": "./dist/manifest.js",
       "default": "./dist/manifest.js"
     },
-    "./manifest.json": "./dist/manifest.json"
+    "./manifest.json": "./dist/manifest.json",
+    "./diagnostics": "./diagnostics.mjs"
   },
   "files": [
     "CHANGELOG.md",
@@ -40,7 +41,8 @@
     "README.md",
     "SECURITY.md",
     "changelog.json",
-    "dist"
+    "dist",
+    "diagnostics.mjs"
   ],
   "publishConfig": {
     "access": "public"
@@ -71,7 +73,9 @@
     "typescript": "^5.9.0"
   },
   "absolutejs": {
-    "manifestContract": 2
+    "manifestContract": 2,
+    "doctorContract": 1,
+    "doctorHostChecks": true
   },
   "peerDependencies": {
     "@absolutejs/health": ">=0.6.0 <0.8.0"
